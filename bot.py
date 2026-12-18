@@ -36,7 +36,7 @@ from aiogram.types import (
 )
 from dotenv import load_dotenv
 
-from ai import AI, AIError, parse_json, project_context, project_tree
+from ai import AI, AIError, chat_json, project_context, project_tree
 from config import Config
 from github_api import GitHub, GitHubError
 from remote_store import RemoteStore, RemoteStoreError, dispatch_workflow
@@ -867,7 +867,7 @@ async def analyze_project(cfg: Config, ai: AI, pending: PendingProject) -> dict:
         tree=project_tree(pending.files),
         context=project_context(pending.files, cfg.ai_context_chars),
     )
-    return parse_json(await ai.chat(prompt))
+    return await chat_json(ai, prompt)
 
 
 def _failed_paths(failures: list[str]) -> set[str]:
@@ -921,12 +921,14 @@ async def edit_project(
         tree=project_tree(pending.files),
         context=project_context(pending.files, cfg.ai_context_chars),
     )
-    data = parse_json(await ai.chat(prompt))
+    data = await chat_json(ai, prompt)
     need = data.get("need_files") or []
     if need and not (data.get("files") or data.get("delete") or data.get("patches")):
         only = [str(x) for x in need][:10]
         extra = project_context(pending.files, cfg.ai_context_chars, only=only)
-        data = parse_json(await ai.chat(prompt + "\n\nNội dung file cần xem thêm:\n" + extra))
+        data = await chat_json(
+            ai, prompt + "\n\nNội dung file cần xem thêm:\n" + extra
+        )
     for _ in range(2):
         _, failures = apply_edits(dict(pending.files), data)
         if not failures:
@@ -942,7 +944,7 @@ async def edit_project(
             "Nội dung chính xác của file liên quan:\n"
             + exact
         )
-        fix = parse_json(await ai.chat(fix_prompt))
+        fix = await chat_json(ai, fix_prompt)
         if not paths:
             break
         data = _merge_fix(data, fix, paths)

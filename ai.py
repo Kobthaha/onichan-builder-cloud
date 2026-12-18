@@ -64,6 +64,9 @@ class AI:
         self.timeout = timeout
         self.max_tokens = max_tokens
         self.temperature = temperature
+        # Ollama / OpenAI-compatible JSON mode: grammar-constrains output to one
+        # JSON object. Flipped off if the endpoint rejects response_format.
+        self._json_mode = True
 
     @property
     def endpoint(self) -> str:
@@ -99,9 +102,11 @@ class AI:
             "max_tokens": max_tokens or self.max_tokens,
             "stream": False,
         }
+        if self._json_mode:
+            payload["response_format"] = {"type": "json_object"}
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         last = "AI không trả lời"
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 async with self._session.post(
                     self.endpoint, json=payload, headers=self._headers(), timeout=timeout
@@ -109,10 +114,18 @@ class AI:
                     body = await resp.text()
                     if resp.status in (429, 500, 502, 503, 504):
                         last = f"AI HTTP {resp.status}: {body[:200]}"
-                        if attempt == 0:
-                            await asyncio.sleep(2)
+                        if attempt < 2:
+                            await asyncio.sleep(2 * (attempt + 1))
                             continue
                         raise AIError(last)
+                    if resp.status in (400, 422) and self._json_mode and (
+                        "response_format" in body or "json_object" in body
+                    ):
+                        # Endpoint does not support JSON mode; drop it and ask again.
+                        log.warning("AI endpoint rejected response_format; retrying without JSON mode")
+                        self._json_mode = False
+                        payload.pop("response_format", None)
+                        continue
                     if resp.status != 200:
                         raise AIError(f"AI HTTP {resp.status}: {body[:300]}")
                 try:
@@ -122,6 +135,7 @@ class AI:
                     raise AIError(f"AI trả dữ liệu lạ: {body[:200]}") from exc
                 if not isinstance(content, str) or not content.strip():
                     raise AIError("AI trả nội dung rỗng")
+                log.info("AI reply %d chars (json_mode=%s)", len(content), self._json_mode)
                 return content
             except asyncio.TimeoutError as exc:
                 last = f"AI quá thời gian {int(self.timeout)} giây"
@@ -129,6 +143,11 @@ class AI:
                     continue
                 raise AIError(last) from exc
         raise AIError(last)
+
+
+def _snippet(text: str, limit: int = 160) -> str:
+    cleaned = " ".join(str(text or "").split())
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
 
 
 def parse_json(text: str) -> dict[str, Any]:
@@ -141,14 +160,36 @@ def parse_json(text: str) -> dict[str, Any]:
         if start >= 0 and end > start:
             candidate = text[start : end + 1]
     if candidate is None:
-        raise AIError("AI không trả JSON")
+        raise AIError(f"AI không trả JSON: {_snippet(text)}")
     try:
         data = json.loads(candidate)
     except json.JSONDecodeError as exc:
-        raise AIError(f"AI trả JSON lỗi: {exc.msg}") from exc
+        raise AIError(f"AI trả JSON lỗi: {exc.msg} ({_snippet(text)})") from exc
     if not isinstance(data, dict):
         raise AIError("AI trả JSON không phải object")
     return data
+
+
+JSON_RETRY_NOTE = (
+    "\n\nLần trước câu trả lời không phải JSON hợp lệ. "
+    "Chỉ trả về đúng một object JSON hợp lệ, không markdown, không giải thích."
+)
+
+
+async def chat_json(client: Any, prompt: str, *, retries: int = 1) -> dict[str, Any]:
+    """Call chat() and parse one JSON object, retrying only on parse failure."""
+    last: AIError | None = None
+    for attempt in range(retries + 1):
+        text = await client.chat(prompt if attempt == 0 else prompt + JSON_RETRY_NOTE)
+        try:
+            return parse_json(text)
+        except AIError as exc:
+            last = exc
+            log.warning(
+                "AI JSON parse failed (attempt %d/%d): %s",
+                attempt + 1, retries + 1, exc,
+            )
+    raise last or AIError("AI không trả JSON")
 
 
 def project_tree(files: dict[str, bytes], limit: int = 300) -> str:
