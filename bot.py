@@ -89,6 +89,7 @@ class ActiveBuild:
     kind: str
     eta_fallback: float
     baseline: int
+    source_name: str = ""
     run_id: int | None = None
     task: asyncio.Task | None = None
     cancelled: bool = False
@@ -243,40 +244,54 @@ def package_ext(kind: str) -> str:
     return ".ipa"
 
 
+def source_label_line(source_name: str | None) -> str | None:
+    name = (source_name or "").strip()
+    if not name:
+        return None
+    label = "File gốc" if name.lower().endswith(".zip") else "Nguồn"
+    return f"{label}: <b>{html.escape(name)}</b>"
+
+
 def render_run(
     run: dict,
     estimate: float | None = None,
     kind: str | None = None,
+    source_name: str | None = None,
 ) -> str:
     number = run.get("run_number") or run.get("id")
     status = run.get("status") or ""
     created = parse_time(run.get("created_at"))
     now = datetime.now(timezone.utc)
     lines = [
-        f"🔢 Lần chạy #{number} • Build {kind or run_kind(run)}",
-        f"📌 Trạng thái: {state_label(run)}",
+        f"🏗 <b>Build {kind or run_kind(run)} • Lần chạy #{number}</b>",
+        f"• 📌 Trạng thái: {state_label(run)}",
     ]
+    src = source_label_line(source_name)
+    if src:
+        lines.append(f"• 📄 {src}")
 
     if status == "completed":
         finished = parse_time(run.get("updated_at")) or now
         took = (finished - created).total_seconds() if created else None
         if took is not None:
-            line = f"⏱ Tổng thời gian: {fmt_duration(took)}"
+            line = f"• ⏱ Tổng thời gian: {fmt_duration(took)}"
             if estimate:
                 line += f" (dự kiến {fmt_duration(estimate)})"
             lines.append(line)
     elif created is not None:
         elapsed = (now - created).total_seconds()
-        lines.append(f"⏱ Đã chạy: {fmt_duration(elapsed)}")
+        lines.append(f"• ⏱ Đã chạy: {fmt_duration(elapsed)}")
         if estimate:
             eta = created + timedelta(seconds=estimate)
             remaining = max((eta - now).total_seconds(), 0)
             if remaining > 0:
                 lines.append(
-                    f"🎯 Dự kiến xong lúc {fmt_clock(eta)} (còn khoảng {fmt_duration(remaining)})"
+                    f"• 🎯 Dự kiến xong lúc {fmt_clock(eta)} (còn ~{fmt_duration(remaining)})"
                 )
             else:
-                lines.append(f"🎯 Dự kiến đã xong lúc {fmt_clock(eta)}, đang chờ cập nhật kết quả...")
+                lines.append(
+                    f"• 🎯 Dự kiến đã xong lúc {fmt_clock(eta)}, đang chờ kết quả..."
+                )
 
     return "\n".join(lines)
 
@@ -464,50 +479,47 @@ def clip(text: str, limit: int) -> str:
 def render_analysis(pending: PendingProject, data: dict) -> str:
     label = project_label(pending.kind)
     lines = [
-        "🧠 <b>Đã đọc source xong</b>",
-        f"📦 <b>{html.escape(pending.zip_name)}</b> • {len(pending.files)} file • Build <b>{label}</b>",
+        f"🧠 <b>Đã đọc source</b> • <b>{html.escape(pending.zip_name)}</b>",
+        f"• 📦 {len(pending.files)} file • 🏗 Build <b>{label}</b>",
     ]
     overview = str(data.get("overview") or "").strip()
     if overview:
-        lines.append(f"\n📝 {html.escape(clip(overview, 700))}")
+        lines.append(f"• 📝 {html.escape(clip(overview, 500))}")
     stack = str(data.get("stack") or "").strip()
     if stack:
-        lines.append(f"🛠 <b>Stack:</b> {html.escape(clip(stack, 300))}")
+        lines.append(f"• 🛠 Stack: {html.escape(clip(stack, 200))}")
     targets = [str(x) for x in (data.get("targets") or []) if str(x).strip()]
     if targets:
-        lines.append(f"🎯 <b>Target:</b> {html.escape(clip(', '.join(targets), 300))}")
+        lines.append(f"• 🎯 Target: {html.escape(clip(', '.join(targets), 200))}")
     entries = [str(x) for x in (data.get("entry_points") or []) if str(x).strip()]
     if entries:
-        lines.append(f"🚪 <b>Entry:</b> {html.escape(clip(', '.join(entries), 300))}")
-    notes = [str(x) for x in (data.get("notes") or []) if str(x).strip()][:5]
-    if notes:
-        lines.append("\n💡 <b>Lưu ý</b>")
-        lines.extend(f"• {html.escape(clip(x, 240))}" for x in notes)
-    issues = [str(x) for x in (data.get("issues") or []) if str(x).strip()][:5]
-    if issues:
-        lines.append("\n⚠️ <b>Có thể ảnh hưởng build</b>")
-        lines.extend(f"• {html.escape(clip(x, 240))}" for x in issues)
+        lines.append(f"• 🚪 Entry: {html.escape(clip(', '.join(entries), 200))}")
+    notes = [str(x) for x in (data.get("notes") or []) if str(x).strip()][:4]
+    lines.extend(f"• 💡 {html.escape(clip(x, 200))}" for x in notes)
+    issues = [str(x) for x in (data.get("issues") or []) if str(x).strip()][:4]
+    lines.extend(f"• ⚠️ {html.escape(clip(x, 200))}" for x in issues)
     if data.get("buildable") is False:
-        lines.append("\n❗ AI đánh giá project có thể build lỗi — vẫn có thể thử.")
+        lines.append("• ❗ AI báo có thể lỗi build — vẫn có thể thử.")
     if pending.saved:
         lines.append(
-            f"\n💾 Đã lưu vào danh sách dự án • sửa {pending.edits} lần • {fmt_saved_time(pending.created)}"
+            f"• 💾 Đã lưu • sửa {pending.edits} lần • {fmt_saved_time(pending.created)}"
         )
-    lines.append("\nBạn muốn chỉnh gì trước khi build không?")
+    lines.append("• ✏️ Bấm «Chỉnh sửa source» nếu muốn sửa trước khi build.")
     return "\n".join(lines)
 
 
 def render_projects(projects: list[dict]) -> str:
     if not projects:
         return (
-            "📚 <b>Dự án source đã lưu</b>\n\n"
-            "📭 Chưa có dự án nào. Gửi file <b>.zip</b> vào chat để bot đọc và lưu lại."
+            "📚 <b>Dự án đã lưu</b>\n\n"
+            "• 📭 Chưa có dự án nào.\n"
+            "• 📁 Gửi file <b>.zip</b> để bot đọc và lưu lại."
         )
     total = sum(int(p.get("bytes") or 0) for p in projects)
     lines = [
-        "📚 <b>Dự án source đã lưu</b>",
-        f"📦 {len(projects)}/{MAX_SAVED_PROJECTS} dự án • {total / 1048576:.1f} MB",
-        "Bấm tên dự án để mở, bấm <b>🧹</b> để dọn dự án đó.",
+        "📚 <b>Dự án đã lưu</b>",
+        f"• 📦 {len(projects)}/{MAX_SAVED_PROJECTS} dự án • {total / 1048576:.1f} MB",
+        "• 👆 Bấm tên để mở • bấm 🧹 để dọn dự án.",
     ]
     return "\n".join(lines)
 
@@ -541,13 +553,13 @@ def project_list_keyboard(projects: list[dict]) -> InlineKeyboardMarkup:
 
 def render_saved_detail(pending: PendingProject) -> str:
     if pending.analysis:
-        return render_analysis(pending, pending.analysis) + "\n\n💾 Đang mở từ danh sách dự án đã lưu."
+        return render_analysis(pending, pending.analysis) + "\n• 💾 Đang mở từ danh sách đã lưu."
     return (
-        f"📂 <b>{html.escape(pending.zip_name)}</b> • {len(pending.files)} file • "
-        f"Build <b>{project_label(pending.kind)}</b>\n"
-        f"🧩 Project: <code>{html.escape(pending.project_line)}</code>\n"
-        f"💾 Sửa {pending.edits} lần • {fmt_saved_time(pending.created)}\n\n"
-        "⚠️ Chưa có phân tích AI cho dự án này. Bấm «🔄 Đọc lại source» để AI đọc."
+        f"📂 <b>{html.escape(pending.zip_name)}</b>\n"
+        f"• 📦 {len(pending.files)} file • 🏗 Build <b>{project_label(pending.kind)}</b>\n"
+        f"• 🧩 Project: <code>{html.escape(pending.project_line)}</code>\n"
+        f"• 🔁 Sửa {pending.edits} lần • {fmt_saved_time(pending.created)}\n"
+        "• ⚠️ Chưa có phân tích AI — bấm «🔄 Đọc lại source»."
     )
 
 
@@ -917,11 +929,11 @@ def render_edit_result(
 ) -> str:
     label = project_label(pending.kind)
     lines = [
-        "✏️ <b>Đã sửa source</b>",
-        f"📦 <b>{html.escape(pending.zip_name)}</b> • {len(pending.files)} file • Build <b>{label}</b>",
+        f"✏️ <b>Đã sửa source</b> • <b>{html.escape(pending.zip_name)}</b>",
+        f"• 📦 {len(pending.files)} file • 🏗 Build <b>{label}</b>",
     ]
     if plan:
-        lines.append(f"\n🧠 {html.escape(clip(plan, 600))}")
+        lines.append(f"• 🧠 {html.escape(clip(plan, 500))}")
     for change in changes[:12]:
         if change["deleted"]:
             mark = f"xoá (−{change['removed']})"
@@ -929,17 +941,17 @@ def render_edit_result(
             mark = f"file mới (+{change['added']})"
         else:
             mark = f"+{change['added']} −{change['removed']}"
-        lines.append(f"📝 <code>{html.escape(change['path'])}</code> ({mark})")
+        lines.append(f"• 📝 <code>{html.escape(change['path'])}</code> ({mark})")
     if len(changes) > 12:
-        lines.append(f"… và {len(changes) - 12} file nữa")
+        lines.append(f"• … và {len(changes) - 12} file nữa")
     for failure in failures[:5]:
-        lines.append(f"⚠️ {html.escape(clip(failure, 160))}")
+        lines.append(f"• ⚠️ {html.escape(clip(failure, 160))}")
     if not changes:
-        lines.append("\n⚠️ AI không trả thay đổi nào áp dụng được.")
-    lines.append(f"\n🔁 Số lần sửa: {pending.edits}")
+        lines.append("• ⚠️ AI không trả thay đổi nào áp dụng được.")
+    lines.append(f"• 🔁 Số lần sửa: {pending.edits}")
     if pending.saved:
-        lines.append("💾 Đã lưu bản đã sửa vào «📚 Dự án đã lưu».")
-    lines.append("Bạn muốn sửa tiếp hay build luôn?")
+        lines.append("• 💾 Đã lưu vào «Dự án đã lưu».")
+    lines.append("• 🚀 Bấm Build để chạy bản đã sửa.")
     return "\n".join(lines)
 
 
@@ -1072,16 +1084,26 @@ async def cancel_late_run(gh: GitHub, branch: str, baseline: int, timeout: float
 
 
 async def deliver(
-    bot: Bot, cfg: Config, gh: GitHub, chat_id: int, run: dict, kind: str = "IPA"
+    bot: Bot,
+    cfg: Config,
+    gh: GitHub,
+    chat_id: int,
+    run: dict,
+    kind: str = "IPA",
+    source_name: str = "",
 ) -> None:
     number = run.get("run_number") or run.get("id")
     conclusion = run.get("conclusion") or "unknown"
     if conclusion != "success":
-        await bot.send_message(
-            chat_id,
-            f"❌ Lần chạy #{number} kết thúc: {state_label(run)}\n"
-            "💡 Bấm «📊 Trạng thái» để xem lại, hoặc gửi lại file để build lần nữa.",
-        )
+        lines = [
+            f"❌ <b>Lần chạy #{number} kết thúc</b>",
+            f"• 📌 Trạng thái: {state_label(run)}",
+        ]
+        src = source_label_line(source_name)
+        if src:
+            lines.append(f"• 📄 {src}")
+        lines.append("• 💡 Bấm «📊 Trạng thái» để xem lại hoặc gửi lại file để build lại.")
+        await bot.send_message(chat_id, "\n".join(lines))
         return
 
     try:
@@ -1096,13 +1118,15 @@ async def deliver(
                 await asyncio.sleep(3)
     except GitHubError as exc:
         await bot.send_message(
-            chat_id, f"⚠️ Lần chạy #{number} thành công nhưng không lấy được danh sách file: {clean(exc)}"
+            chat_id,
+            f"⚠️ <b>Lần chạy #{number} xong nhưng lỗi lấy file</b>\n• {clean(exc)}",
         )
         return
 
     if not artifacts:
         await bot.send_message(
-            chat_id, f"⚠️ Lần chạy #{number} thành công nhưng không có file build nào."
+            chat_id,
+            f"⚠️ <b>Lần chạy #{number} xong nhưng không có file build.</b>",
         )
         return
 
@@ -1117,8 +1141,8 @@ async def deliver(
     if size > cap:
         await bot.send_message(
             chat_id,
-            f"⚠️ File build ra nặng {size / 1048576:.1f} MB, vượt giới hạn gửi file của bot "
-            f"({cap / 1048576:.0f} MB) nên bot không gửi qua chat được.",
+            f"⚠️ <b>File quá lớn để gửi</b>\n"
+            f"• 📦 {size / 1048576:.1f} MB • giới hạn bot {cap / 1048576:.0f} MB",
         )
         return
 
@@ -1129,28 +1153,43 @@ async def deliver(
         name, payload = extract_package(blob, ext)
     except (GitHubError, zipfile.BadZipFile) as exc:
         log.exception("artifact fetch failed for run %s", number)
-        await bot.send_message(chat_id, f"⚠️ Không tải được file build: {clean(exc)}")
+        await bot.send_message(
+            chat_id, f"⚠️ <b>Không tải được file build</b>\n• {clean(exc)}"
+        )
         return
 
     log.info(
         "delivering %s (%d bytes) for run %s to chat %s", name, len(payload), number, chat_id
     )
+    caption_lines = [
+        "✅ <b>Build xong!</b>",
+        f"• 📦 File: <b>{html.escape(name)}</b>",
+        f"• 📏 Dung lượng: {len(payload) / 1048576:.1f} MB",
+        f"• 🏗 Loại: {kind}",
+    ]
+    src = source_label_line(source_name)
+    if src:
+        caption_lines.append(f"• 📄 {src}")
+    caption_lines.append(f"• 🔢 Lần chạy: #{number}")
+    created = parse_time(run.get("created_at"))
+    finished = parse_time(run.get("updated_at"))
+    if created and finished:
+        took = (finished - created).total_seconds()
+        if took >= 0:
+            caption_lines.append(f"• ⏱ Thời gian: {fmt_duration(took)}")
     try:
         await bot.send_document(
             chat_id,
             BufferedInputFile(payload, filename=name),
-            caption=(
-                f"✅ Build xong!\n"
-                f"📦 {kind} • {name} ({len(payload) / 1048576:.1f} MB)\n"
-                f"🔢 Lần chạy #{number}"
-            ),
+            caption="\n".join(caption_lines),
             request_timeout=UPLOAD_REQUEST_TIMEOUT,
         )
     except Exception as exc:  # noqa: BLE001 - Telegram rejection must still report
         log.exception("send_document failed for run %s", number)
         await bot.send_message(
             chat_id,
-            f"⚠️ Build xong nhưng Telegram từ chối nhận file {name}: {clean(exc)}",
+            f"⚠️ <b>Build xong nhưng Telegram từ chối nhận file</b>\n"
+            f"• 📦 {html.escape(name)}\n• {clean(exc)}",
         )
 
 
@@ -1180,7 +1219,12 @@ async def watch_run(
         run_id = int(run["id"])
         build.run_id = run_id
         LAST_RUNS[chat_id] = {
-            "gh": gh, "run_id": run_id, "branch": branch, "workflow": workflow, "kind": label
+            "gh": gh,
+            "run_id": run_id,
+            "branch": branch,
+            "workflow": workflow,
+            "kind": label,
+            "source_name": build.source_name,
         }
         started = time.monotonic()
         estimate: float = build.eta_fallback
@@ -1209,14 +1253,15 @@ async def watch_run(
             number = int(run.get("run_number") or 0)
             if number and number != last_number:
                 last_number = number
-                extra = (
-                    f"\n🚀 Đã bắt đầu build {label}!\n"
-                    f"📊 Ước tính dựa trên trung bình các lần build trước: ~{fmt_duration(estimate)}\n"
-                    f"🔔 Mình sẽ nhắn lại kèm file {ext} khi xong."
-                )
-                await bot.send_message(chat_id, f"🔢 Lần chạy #{number}{extra}")
+                started_lines = [f"🚀 <b>Đang build {label} • Lần chạy #{number}</b>"]
+                src = source_label_line(build.source_name)
+                if src:
+                    started_lines.append(f"• 📄 {src}")
+                started_lines.append(f"• 🎯 Dự kiến: ~{fmt_duration(estimate)}")
+                started_lines.append(f"• 🔔 Bot sẽ gửi file {ext} khi xong.")
+                await bot.send_message(chat_id, "\n".join(started_lines))
 
-            text = render_run(run, estimate, label)
+            text = render_run(run, estimate, label, build.source_name or None)
             if text != last_text:
                 await safe_edit(bot, chat_id, message_id, text)
                 last_text = text
@@ -1227,9 +1272,9 @@ async def watch_run(
             if time.monotonic() - started > cfg.build_timeout:
                 await bot.send_message(
                     chat_id,
-                    f"⌛ Lần chạy #{run.get('run_number') or run_id} vẫn đang chạy sau "
-                    f"{int(cfg.build_timeout // 60)} phút — bot dừng theo dõi. "
-                    "Bạn có thể bấm «📊 Trạng thái» để kiểm tra sau.",
+                    f"⌛ <b>Lần chạy #{run.get('run_number') or run_id} chạy quá "
+                    f"{int(cfg.build_timeout // 60)} phút</b>\n"
+                    "• Bot dừng theo dõi — bấm «📊 Trạng thái» để kiểm tra sau.",
                 )
                 return
 
@@ -1250,26 +1295,30 @@ async def watch_run(
     if build.cancelled:
         await safe_edit(bot, chat_id, message_id, f"🛑 Đã huỷ lần chạy #{number}.")
     else:
-        await deliver(bot, cfg, gh, chat_id, run, label)
+        await deliver(bot, cfg, gh, chat_id, run, label, build.source_name)
 
 
 async def start_build(bot: Bot, cfg: Config, gh: GitHub, chat_id: int, branch: str) -> None:
     running = ACTIVE_BUILDS.get(chat_id)
     if running is not None and running.running():
-        await bot.send_message(chat_id, "⏳ Đang có build chạy rồi — chờ xong hoặc bấm ❌ Huỷ build trước.")
+        await bot.send_message(
+            chat_id, "⏳ Đang có build chạy — chờ xong hoặc bấm «❌ Huỷ build»."
+        )
         return
 
     try:
         baseline = await gh.newest_run_id(branch)
         await gh.dispatch(cfg.workflow, branch, DEFAULT_INPUTS)
     except GitHubError as exc:
-        await bot.send_message(chat_id, f"❌ Không gửi được yêu cầu build: {clean(exc)}")
+        await bot.send_message(
+            chat_id, f"❌ <b>Không gửi được yêu cầu build</b>\n• {clean(exc)}"
+        )
         return
 
     note = await bot.send_message(
         chat_id,
-        "🚀 Đã xếp hàng build repo có sẵn.\n"
-        "⏳ Đang chờ hệ thống nhận việc, vài giây nữa sẽ báo giờ dự kiến xong...",
+        "🚀 <b>Đã xếp hàng build repo</b>\n"
+        "• ⏳ Đang chờ máy build nhận việc...",
     )
     build = ActiveBuild(
         client=gh,
@@ -1278,6 +1327,7 @@ async def start_build(bot: Bot, cfg: Config, gh: GitHub, chat_id: int, branch: s
         kind="IPA",
         eta_fallback=cfg.eta_fallback,
         baseline=baseline,
+        source_name=f"{cfg.repo}@{branch}",
     )
     ACTIVE_BUILDS[chat_id] = build
     build.task = asyncio.create_task(
@@ -1304,7 +1354,7 @@ async def start_zip_build_files(
     except OSError as exc:
         await safe_edit(
             bot, chat_id, message_id,
-            f"❌ Không nhận file {zip_name}: {clean(exc)}",
+            f"❌ <b>Không nhận được file</b>\n• {html.escape(zip_name)}\n• {clean(exc)}",
             reply_markup=EMPTY_KEYBOARD,
         )
         return
@@ -1318,16 +1368,17 @@ async def start_zip_build_files(
         kind=label,
         eta_fallback=eta_fallback,
         baseline=0,
+        source_name=zip_name,
     )
     ACTIVE_BUILDS[chat_id] = build
     try:
         await safe_edit(
             bot, chat_id, message_id,
-            f"📥 Đã nhận file: <b>{html.escape(zip_name)}</b>\n"
-            f"📦 Số file trong zip: {len(files)}\n"
-            f"🧩 Project tìm thấy: <code>{html.escape(project_line)}</code>\n"
-            f"🏗 Loại build: <b>{label}</b>\n"
-            f"☁️ Đang chuẩn bị build...",
+            f"🏗 <b>Chuẩn bị build {label}</b>\n"
+            f"• 📄 File gốc: <b>{html.escape(zip_name)}</b>\n"
+            f"• 🧩 Project: <code>{html.escape(project_line)}</code>\n"
+            f"• 📦 Số file: {len(files)}\n"
+            f"• ☁️ Đang đẩy source lên máy chủ...",
             reply_markup=EMPTY_KEYBOARD,
         )
         t0 = time.monotonic()
@@ -1348,15 +1399,16 @@ async def start_zip_build_files(
             ACTIVE_BUILDS.pop(chat_id, None)
         await safe_edit(
             bot, chat_id, message_id,
-            f"❌ Không nhận file {zip_name}: {clean(exc)}",
+            f"❌ <b>Không nhận được file</b>\n• {html.escape(zip_name)}\n• {clean(exc)}",
             reply_markup=EMPTY_KEYBOARD,
         )
         return
     await safe_edit(
         bot, chat_id, message_id,
-        f"🚀 Đã đẩy {len(files)} file và bắt đầu build {label}.\n"
-        f"🧩 Project: <code>{html.escape(project_line)}</code>\n"
-        f"⏳ Đang chờ nhận việc, vài giây nữa sẽ báo giờ dự kiến xong...",
+        f"🚀 <b>Đã bắt đầu build {label}</b>\n"
+        f"• 📄 File gốc: <b>{html.escape(zip_name)}</b>\n"
+        f"• 🧩 Project: <code>{html.escape(project_line)}</code>\n"
+        f"• ⏳ Đang chờ máy build nhận việc...",
         reply_markup=EMPTY_KEYBOARD,
     )
     build.task = asyncio.create_task(
@@ -1379,7 +1431,7 @@ async def prepare_project(
     except (zipfile.BadZipFile, ValueError) as exc:
         await safe_edit(
             bot, chat_id, message_id,
-            f"❌ Không nhận file {zip_name}: {clean(exc)}",
+            f"❌ <b>Không nhận được file</b>\n• {html.escape(zip_name)}\n• {clean(exc)}",
             reply_markup=EMPTY_KEYBOARD,
         )
         return
@@ -1397,28 +1449,28 @@ async def prepare_project(
     PENDING[chat_id] = pending
     saved = await save_pending_async(pending)
     saved_line = (
-        "💾 Đã lưu vào «📚 Dự án đã lưu»"
+        "💾 Đã lưu vào «Dự án đã lưu»"
         if saved
-        else "⚠️ Không lưu được vào danh sách dự án (vẫn build/sửa bình thường)"
+        else "⚠️ Không lưu được vào danh sách (vẫn build được)"
     )
     base = (
-        f"📥 Đã nhận file: <b>{html.escape(zip_name)}</b>\n"
-        f"📦 Số file: {len(files)}\n"
-        f"🧩 Project: <code>{html.escape(pending.project_line)}</code>\n"
-        f"🏗 Loại build: <b>{label}</b>\n"
-        f"{saved_line}"
+        f"📥 <b>{html.escape(zip_name)}</b>\n"
+        f"• 📦 Số file: {len(files)}\n"
+        f"• 🧩 Project: <code>{html.escape(pending.project_line)}</code>\n"
+        f"• 🏗 Loại build: <b>{label}</b>\n"
+        f"• {saved_line}"
     )
     if ai is None:
         await safe_edit(
             bot, chat_id, message_id,
-            base + "\n\n🧠 AI chưa cấu hình — không đọc source trước được.\nBấm build khi sẵn sàng.",
+            base + "\n• 🧠 AI chưa cấu hình — bấm Build để chạy.",
             reply_markup=project_keyboard(pending, False),
         )
         return
 
     await safe_edit(
         bot, chat_id, message_id,
-        base + "\n\n🧠 Đang đọc source...",
+        base + "\n• 🧠 Đang đọc source...",
         reply_markup=EMPTY_KEYBOARD,
     )
     try:
@@ -1428,7 +1480,7 @@ async def prepare_project(
         log.warning("analysis failed for %s: %s", zip_name, exc)
         await safe_edit(
             bot, chat_id, message_id,
-            base + f"\n\n⚠️ AI không đọc được source: {clean(exc)}\nBấm build luôn nếu muốn.",
+            base + f"\n• ⚠️ AI không đọc được: {clean(exc)}\n• 🚀 Bấm Build để chạy luôn.",
             reply_markup=project_keyboard(pending, True),
         )
         return
@@ -1443,39 +1495,41 @@ async def prepare_project(
 
 HELP_TEXT = (
     "📖 <b>Hướng dẫn nhanh</b>\n\n"
-    "1️⃣ <b>Build repo có sẵn</b> — bấm «🔨 Build repo» để build project có sẵn của bot.\n"
-    "   Gõ <code>/build ten-nhanh</code> để build nhánh khác.\n\n"
-    "2️⃣ <b>Build từ file zip</b> — bấm «📁 Gửi file .zip» rồi đính kèm một file .zip:\n"
-    "   • Project Xcode (<code>.xcodeproj</code>, <code>.xcworkspace</code>, <code>Package.swift</code>) → trả về <code>.ipa</code> hoặc <code>.tipa</code> (TrollStore).\n"
-    "   • Project Android dùng Gradle (<code>settings.gradle</code>, <code>build.gradle</code>, <code>gradlew</code>) → trả về <code>.apk</code>.\n"
-    "   • Project Windows (<code>.sln</code>, <code>.csproj</code>, <code>.vcxproj</code>, <code>CMakeLists.txt</code>, <code>Cargo.toml</code>, <code>go.mod</code>, <code>pyproject.toml</code>, <code>requirements.txt</code>, source <code>.py</code>/<code>.c</code>/<code>.cpp</code>/<code>.go</code>) → trả về <code>.exe</code>.\n"
-    "   • 🧠 AI đọc source, tóm tắt project và hỏi có muốn sửa gì không trước khi build.\n"
-    "     Bấm «✏️ Chỉnh sửa source» rồi nhắn yêu cầu (đổi tên app, bundle id, giao diện, thêm chức năng...).\n"
-    "     AI sửa source, báo file đã đổi; xong bấm «🚀 Build IPA» hoặc «🧩 Build TIPA» (Android: «🚀 Build APK», Windows: «🖥 Build EXE»).\n"
-    "   • TIPA là bản IPA đổi đuôi <code>.tipa</code> để cài trực tiếp bằng TrollStore.\n"
-    "   Bot tự nhận diện, đưa code lên máy chủ build, báo tiến độ + giờ dự kiến xong rồi gửi file về chat.\n\n"
-    "3️⃣ <b>Dự án đã lưu</b> — mỗi file .zip gửi lên được lưu lại kèm phân tích + chỉnh sửa.\n"
-    "   Bấm «📚 Dự án đã lưu» hoặc gõ <code>/projects</code> để xem danh sách.\n"
-    "   Bấm tên dự án để mở lại, bấm <b>🧹</b> để dọn (xoá vĩnh viễn, có xác nhận).\n\n"
-    "4️⃣ <b>Theo dõi</b> — «📊 Trạng thái» xem lần chạy mới nhất; «❌ Huỷ build» dừng lần đang chạy.\n\n"
-    "⚠️ <b>Lưu ý</b>\n"
-    f"• File .zip gửi qua Telegram tối đa {ZIP_DOWNLOAD_CAP // 1048576} MB.\n"
-    "• IPA/TIPA là bản <b>chưa ký</b> — cần tự ký lại (Sideloadly / AltStore / TrollStore) mới cài được.\n"
-    "• APK build ở bản <b>debug</b>, ký bằng debug key, cài trực tiếp lên Android.\n"
-    "• IPA/TIPA build bằng máy macOS (~1–3 phút), APK build bằng máy Linux (~2–5 phút), EXE build bằng máy Windows (~2–6 phút).\n"
+    "<b>1. Build từ file .zip</b>\n"
+    "• 📁 Bấm 📎 → chọn file <b>.zip</b> → gửi.\n"
+    "• 🧠 AI đọc source, báo tóm tắt.\n"
+    "• ✏️ Bấm «Chỉnh sửa source» nếu muốn sửa.\n"
+    "• 🚀 Bấm «Build IPA» / «Build TIPA» / «Build APK» / «Build EXE».\n"
+    "• 📦 Nhận file hoàn thành kèm tên file gốc, dung lượng, lần chạy.\n\n"
+    "<b>2. Build repo có sẵn</b>\n"
+    "• 🔨 Bấm «Build repo» hoặc gõ <code>/build ten-nhanh</code>.\n\n"
+    "<b>3. Dự án đã lưu</b>\n"
+    "• 📚 Bấm «Dự án đã lưu» hoặc gõ <code>/projects</code>.\n"
+    "• 📂 Bấm tên để mở • bấm 🧹 để dọn (có xác nhận).\n\n"
+    "<b>4. Theo dõi</b>\n"
+    "• 📊 «Trạng thái» xem lần chạy mới nhất.\n"
+    "• ❌ «Huỷ build» dừng build đang chạy.\n\n"
+    "<b>Lưu ý</b>\n"
+    "• 🍏 IPA/TIPA chưa ký — cần tự ký (TrollStore/Sideloadly/AltStore).\n"
+    "• 🤖 APK bản debug — cài trực tiếp Android.\n"
+    "• 🖥 EXE build trên Windows — chạy trực tiếp.\n"
+    f"• 📁 File .zip tối đa {ZIP_DOWNLOAD_CAP // 1048576} MB.\n"
 )
 
 
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     await message.answer(
-        "👋 <b>Chào bạn! Gửi file .zip vào đây là bot tự đọc source rồi build.</b>\n\n"
-        "📁 <b>Bước 1:</b> bấm nút 📎 và gửi file <b>.zip</b> chứa project Xcode, Android hoặc Windows\n"
-        "🧠 <b>Bước 2:</b> AI đọc source, tóm tắt project và hỏi có muốn sửa gì trước khi build không\n"
-        "🔨 <b>Bước 3:</b> bấm «🚀 Build IPA» / «🧩 Build TIPA» / «🚀 Build APK» / «🖥 Build EXE» (hoặc sửa trước bằng «✏️ Chỉnh sửa source»)\n"
-        "⏳ <b>Bước 4:</b> bot báo tiến độ + giờ dự kiến xong rồi gửi file <b>.ipa</b> / <b>.tipa</b> / <b>.apk</b> / <b>.exe</b>\n\n"
-        "📚 File gửi lên được lưu vào «📚 Dự án đã lưu» — bấm để mở lại hoặc dọn dự án cũ.\n"
-        "Muốn build repo có sẵn thì bấm «🔨 Build repo».",
+        "👋 <b>Chào bạn! Gửi file .zip để build app.</b>\n\n"
+        "<b>Các bước:</b>\n"
+        "• 📁 Bấm 📎 gửi file <b>.zip</b> (Xcode, Android hoặc Windows).\n"
+        "• 🧠 AI đọc source và báo tóm tắt.\n"
+        "• ✏️ Bấm «Chỉnh sửa source» nếu muốn sửa (không bắt buộc).\n"
+        "• 🚀 Bấm «Build IPA» / «Build TIPA» / «Build APK» / «Build EXE».\n"
+        "• 📦 Bot báo tiến độ rồi gửi file hoàn thành về chat.\n\n"
+        "<b>Tiện ích:</b>\n"
+        "• 📚 File gửi lên được lưu trong «Dự án đã lưu».\n"
+        "• 🔨 Muốn build project có sẵn thì bấm «Build repo».",
         reply_markup=main_keyboard(),
     )
 
@@ -1519,11 +1573,12 @@ async def on_build_button(message: Message, cfg: Config, gh: GitHub, bot: Bot) -
 @router.message(F.text == BTN_ZIP)
 async def on_zip_button(message: Message) -> None:
     await message.answer(
-        "📁 Bấm nút đính kèm (📎), chọn file <b>.zip</b> rồi gửi vào đây.\n"
-        "• Project Xcode (<code>.xcodeproj</code> / <code>.xcworkspace</code>) → bot trả về <code>.ipa</code> hoặc <code>.tipa</code> (TrollStore).\n"
-        "• Project Android (<code>settings.gradle</code> / <code>build.gradle</code>) → bot trả về <code>.apk</code>.\n"
-        "• Project Windows (<code>.sln</code> / <code>.csproj</code> / <code>.vcxproj</code> / <code>CMakeLists.txt</code> / <code>Cargo.toml</code> / <code>go.mod</code> / <code>.py</code>) → bot trả về <code>.exe</code>.\n"
-        "🧠 AI sẽ đọc source, báo thông tin chi tiết và hỏi có cần chỉnh sửa gì trước khi build không."
+        "📁 <b>Gửi file .zip</b>\n"
+        "• 👆 Bấm 📎 → chọn file <b>.zip</b> → gửi.\n"
+        "• 🍏 Xcode → <code>.ipa</code> / <code>.tipa</code>.\n"
+        "• 🤖 Android → <code>.apk</code>.\n"
+        "• 🖥 Windows → <code>.exe</code>.\n"
+        "• 🧠 AI đọc source và báo tóm tắt trước khi build."
     )
 
 
@@ -1577,7 +1632,7 @@ async def cmd_status(
         reverse=True,
     )
     seen: set[int] = set()
-    blocks = ["🆕 <b>Trạng thái build gần nhất</b>"]
+    blocks = ["📊 <b>Trạng thái build gần nhất</b>"]
     for run, client in candidates:
         if len(seen) >= 2:
             break
@@ -1585,11 +1640,13 @@ async def cmd_status(
         if run_id_key in seen:
             continue
         seen.add(run_id_key)
-        label = "📁 Build từ file .zip" if client.repo == cfg.upload_repo else "🔨 Build repo có sẵn"
+        label = "📁 Từ file .zip" if client.repo == cfg.upload_repo else "🔨 Từ repo có sẵn"
         kind_hint = None
+        source_hint = None
         if tracked is not None and int(tracked.get("run_id") or 0) == run_id_key:
             kind_hint = str(tracked.get("kind") or "") or None
-        blocks.append(f"{label}\n{render_run(run, None, kind_hint)}")
+            source_hint = str(tracked.get("source_name") or "") or None
+        blocks.append(f"<b>{label}</b>\n{render_run(run, None, kind_hint, source_hint)}")
     await message.answer("\n\n".join(blocks))
 
 
@@ -1688,7 +1745,7 @@ async def download_document(
                             last_update = now
                             pct = min(got * 100 // total, 100) if total > 0 else 0
                             text = (
-                                f"⬇️ Đang nhận file... {got / 1048576:.1f}/"
+                                f"⬇️ Đang tải... {got / 1048576:.1f}/"
                                 f"{total / 1048576:.1f} MB ({pct}%)"
                             )
                             await safe_edit(bot, chat_id, message_id, text)
@@ -1720,11 +1777,11 @@ async def download_document(
                             if total > 0:
                                 pct = min(got * 100 // total, 100)
                                 text = (
-                                    f"⬇️ Đang tải file từ Telegram... "
+                                    f"⬇️ Đang tải... "
                                     f"{got / 1048576:.1f}/{total / 1048576:.1f} MB ({pct}%)"
                                 )
                             else:
-                                text = f"⬇️ Đang tải file từ Telegram... {got / 1048576:.1f} MB"
+                                text = f"⬇️ Đang tải... {got / 1048576:.1f} MB"
                             await safe_edit(bot, chat_id, message_id, text)
             data = buf.getvalue()
             if not data:
@@ -1748,7 +1805,7 @@ async def download_document(
                     bot,
                     chat_id,
                     message_id,
-                    f"⚠️ Tải file bị ngắt, đang thử lại ({attempt + 1}/{DOWNLOAD_ATTEMPTS})...",
+                    f"⚠️ Tải bị ngắt — thử lại ({attempt + 1}/{DOWNLOAD_ATTEMPTS})...",
                 )
                 await asyncio.sleep(2 * attempt)
     raise DownloadError(
@@ -1771,39 +1828,39 @@ async def on_document(
     zip_name = doc.file_name or "upload.zip"
     if not zip_name.lower().endswith(".zip"):
         await message.answer(
-            "⚠️ Chỉ nhận file <b>.zip</b> chứa project Xcode, Android hoặc Windows."
+            "⚠️ <b>Chỉ nhận file .zip</b>\n• 🍏 Xcode / 🤖 Android / 🖥 Windows."
         )
         return
     if ghu is None or not cfg.upload_repo:
-        await message.answer("⚠️ Bot chưa được cấu hình repo nhận file (UPLOAD_REPO).")
+        await message.answer("⚠️ Bot chưa được cấu hình nơi nhận file (UPLOAD_REPO).")
         return
     chat_id = message.chat.id
     if chat_id in DOWNLOADS:
-        await message.answer("⏳ File trước đang được tải — chờ xong rồi gửi tiếp nhé.")
+        await message.answer("⏳ File trước đang tải — chờ xong rồi gửi tiếp.")
         return
     running = ACTIVE_BUILDS.get(chat_id)
     if running is not None and running.running():
-        await message.answer("⏳ Đang có build chạy rồi — chờ xong hoặc bấm ❌ Huỷ build trước nhé.")
+        await message.answer("⏳ Đang có build chạy — chờ xong hoặc bấm «❌ Huỷ build».")
         return
     size = int(doc.file_size or 0)
     if size > ZIP_DOWNLOAD_CAP:
         await message.answer(
-            f"⚠️ File {zip_name} nặng {size / 1048576:.1f} MB — vượt giới hạn "
-            f"{ZIP_DOWNLOAD_CAP // 1048576} MB của bot.\n"
-            "Hãy xoá bớt thư mục build/Pods/.git/node_modules rồi nén lại."
+            f"⚠️ <b>{html.escape(zip_name)}</b> nặng {size / 1048576:.1f} MB — "
+            f"vượt giới hạn {ZIP_DOWNLOAD_CAP // 1048576} MB.\n"
+            "• 🗜 Xoá bớt build/Pods/.git/node_modules rồi nén lại."
         )
         return
     note = await message.answer(
-        f"📥 Đã nhận <b>{html.escape(zip_name)}</b> ({size / 1048576:.1f} MB).\n"
-        "⬇️ Đang tải file từ Telegram..."
+        f"📥 <b>{html.escape(zip_name)}</b> ({size / 1048576:.1f} MB)\n"
+        "• ⬇️ Đang tải file..."
     )
     DOWNLOADS.add(chat_id)
     try:
         blob = await download_document(bot, http, doc, chat_id, note.message_id)
         await safe_edit(
             bot, chat_id, note.message_id,
-            f"📦 Đã tải xong <b>{html.escape(zip_name)}</b> "
-            f"({len(blob) / 1048576:.1f} MB).\n🧩 Đang giải nén và kiểm tra source...",
+            f"✅ Đã tải xong <b>{html.escape(zip_name)}</b> ({len(blob) / 1048576:.1f} MB)\n"
+            "• 🧩 Đang giải nén và kiểm tra source...",
             reply_markup=EMPTY_KEYBOARD,
         )
         await prepare_project(
@@ -1813,15 +1870,14 @@ async def on_document(
         log.warning("download failed for %s: %s", zip_name, exc)
         await safe_edit(
             bot, chat_id, note.message_id,
-            f"❌ Tải file <b>{html.escape(zip_name)}</b> thất bại: {clean(exc)}\n"
-            "Gửi lại file giúp mình nhé.",
+            f"❌ <b>Tải file thất bại</b>\n• 📄 {html.escape(zip_name)}\n• {clean(exc)}",
             reply_markup=EMPTY_KEYBOARD,
         )
     except Exception:
         log.exception("document flow failed for %s", zip_name)
         await safe_edit(
             bot, chat_id, note.message_id,
-            "⚠️ Có lỗi khi xử lý file. Gửi lại file giúp mình nhé.",
+            "⚠️ <b>Có lỗi khi xử lý file</b>\n• Gửi lại file giúp mình nhé.",
             reply_markup=EMPTY_KEYBOARD,
         )
     finally:
@@ -1881,8 +1937,8 @@ async def on_project_callback(
         await cb.answer()
         await bot.send_message(
             chat_id,
-            "✏️ Gửi tin nhắn mô tả chỉnh sửa bạn muốn (ví dụ: đổi tên app, sửa bundle id, "
-            "đổi màu giao diện, thêm chức năng...).",
+            "✏️ <b>Chỉnh sửa source</b>\n"
+            "• Gửi tin nhắn mô tả thay đổi (đổi tên app, bundle id, giao diện, thêm chức năng...).",
         )
         return
 
@@ -1895,7 +1951,7 @@ async def on_project_callback(
         if message_id is not None:
             await safe_edit(
                 bot, chat_id, message_id,
-                "🧠 Đang đọc lại source...",
+                "🧠 <b>Đang đọc lại source...</b>",
                 reply_markup=EMPTY_KEYBOARD,
             )
         try:
@@ -1906,7 +1962,7 @@ async def on_project_callback(
             if message_id is not None:
                 await safe_edit(
                     bot, chat_id, message_id,
-                    f"⚠️ AI không đọc được source: {clean(exc)}",
+                    f"⚠️ <b>AI không đọc được source</b>\n• {clean(exc)}",
                     reply_markup=project_keyboard(pending, True),
                 )
             return
@@ -1926,7 +1982,7 @@ async def on_project_callback(
         if message_id is not None:
             await safe_edit(
                 bot, chat_id, message_id,
-                "❌ Đã huỷ project đang chờ. Gửi .zip mới khi cần.",
+                "❌ <b>Đã huỷ project đang chờ</b>\n• Gửi .zip mới khi cần.",
                 reply_markup=EMPTY_KEYBOARD,
             )
         return
@@ -1985,9 +2041,9 @@ async def on_projects_callback(
         raw_kind = str(meta.get("kind") or "ios")
         kind = "APK" if raw_kind == "android" else "EXE" if raw_kind == "windows" else "IPA/TIPA"
         text = (
-            "🧹 <b>Dọn dự án này?</b>\n\n"
-            f"📦 <b>{name}</b> • {kind} • {int(meta.get('files') or 0)} file\n"
-            "Xoá source đã lưu khỏi máy chủ bot. Không thể hoàn tác."
+            "🧹 <b>Dọn dự án này?</b>\n"
+            f"• 📦 <b>{name}</b> • {kind} • {int(meta.get('files') or 0)} file\n"
+            "• ⚠️ Xoá vĩnh viễn khỏi máy chủ bot, không hoàn tác."
         )
         if message_id is not None:
             await safe_edit(bot, chat_id, message_id, text, reply_markup=confirm_clean_keyboard(pid))
@@ -2006,7 +2062,7 @@ async def on_projects_callback(
             PENDING.pop(chat_id, None)
         log.info("cleaned saved project %s/%s (%s)", chat_id, pid, name)
         await cb.answer("🧹 Đã dọn dự án.")
-        await show_list(prefix=f"🧹 Đã dọn dự án <b>{name}</b> khỏi danh sách.\n\n")
+        await show_list(prefix=f"🧹 Đã dọn <b>{name}</b> khỏi danh sách.\n\n")
         return
 
     await cb.answer()
@@ -2026,7 +2082,7 @@ async def on_free_text(
     if not instruction:
         return
     pending.awaiting_edit = False
-    note = await message.answer("🧠 Đang đọc và sửa source...")
+    note = await message.answer("🧠 <b>Đang đọc và sửa source...</b>")
     try:
         await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
         data = await edit_project(cfg, ai, pending, instruction)
@@ -2034,7 +2090,8 @@ async def on_free_text(
         log.warning("edit failed: %s", exc)
         await safe_edit(
             bot, message.chat.id, note.message_id,
-            f"⚠️ AI không sửa được: {clean(exc)}\nBấm «✏️ Chỉnh sửa source» để thử lại.",
+            f"⚠️ <b>AI không sửa được</b>\n• {clean(exc)}\n"
+            "• Bấm «✏️ Chỉnh sửa source» để thử lại.",
             reply_markup=project_keyboard(pending, True),
         )
         return
