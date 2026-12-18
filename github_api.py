@@ -5,9 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import os
+import shutil
 import statistics
+import tempfile
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -19,6 +23,11 @@ ETA_CACHE_TTL = 120.0
 INLINE_FILE_MAX = 512 * 1024
 INLINE_TOTAL_MAX = 8 * 1024 * 1024
 BLOB_CONCURRENCY = 12
+# GitHub's git/blobs endpoint rejects large base64 JSON bodies with HTTP 422
+# ("input was too large to process"). Past these limits the branch is pushed
+# with the git CLI instead, which handles big binaries fine.
+GIT_PUSH_TOTAL_BYTES = 24 * 1024 * 1024
+GIT_PUSH_FILE_BYTES = 20 * 1024 * 1024
 
 
 class GitHubError(RuntimeError):
@@ -28,6 +37,7 @@ class GitHubError(RuntimeError):
 class GitHub:
     def __init__(self, token: str, repo: str, session: aiohttp.ClientSession) -> None:
         self.repo = repo
+        self._token = token
         self._session = session
         self._eta_cache: dict[str, tuple[float, int | None]] = {}
         self._headers = {
@@ -160,8 +170,16 @@ class GitHub:
         """Create an orphan commit carrying files and point a fresh branch at it.
 
         Small UTF-8 text files ride inline in the tree request (one call);
-        binaries and oversized files fall back to the blob endpoint.
+        binaries and oversized files fall back to the blob endpoint. When the
+        payload is too big for the blob endpoint, push with the git CLI.
         """
+        total = sum(len(d) for d in files.values())
+        if total >= GIT_PUSH_TOTAL_BYTES or any(
+            len(d) >= GIT_PUSH_FILE_BYTES for d in files.values()
+        ):
+            await self._push_branch_git(branch, files, message)
+            return
+
         entries: list[dict[str, str]] = []
         inline_total = 0
         pending: list[tuple[str, bytes]] = []
@@ -202,6 +220,96 @@ class GitHub:
             f"/repos/{self.repo}/git/refs",
             json={"ref": f"refs/heads/{branch}", "sha": commit["sha"]},
         )
+
+    def _remote_url(self) -> str:
+        return f"https://github.com/{self.repo}.git"
+
+    async def _git(
+        self, cmd: list[str], env: dict[str, str], timeout: float = 180.0
+    ) -> None:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+        except OSError as exc:
+            raise GitHubError(f"git unavailable for large upload: {exc}") from exc
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout)
+        except asyncio.TimeoutError as exc:
+            proc.kill()
+            await proc.wait()
+            raise GitHubError(f"git command timed out after {int(timeout)}s") from exc
+        if proc.returncode != 0:
+            raw = (err or out).decode("utf-8", "replace").strip()
+            for secret in (
+                self._token,
+                base64.b64encode(f"x-access-token:{self._token}".encode()).decode(),
+            ):
+                if secret:
+                    raw = raw.replace(secret, "***")
+            raise GitHubError(
+                f"git push failed (exit {proc.returncode}): {raw[:300]}"
+            )
+
+    async def _push_branch_git(
+        self, branch: str, files: dict[str, bytes], message: str
+    ) -> None:
+        tmp = await asyncio.to_thread(tempfile.mkdtemp, prefix="onichan-upload-")
+        root = Path(tmp)
+
+        def write_tree() -> None:
+            for path, data in files.items():
+                parts = [p for p in path.split("/") if p and p not in (".", "..")]
+                if not parts or ".git" in parts:
+                    continue
+                dest = root.joinpath(*parts)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+
+        try:
+            await asyncio.to_thread(write_tree)
+            auth = base64.b64encode(
+                f"x-access-token:{self._token}".encode()
+            ).decode("ascii")
+            env = {
+                **os.environ,
+                "HOME": tmp,
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }
+            git = [
+                "git",
+                "-C",
+                tmp,
+                "-c",
+                f"http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}",
+                "-c",
+                "user.name=onichan-builder",
+                "-c",
+                "user.email=onichan-builder@users.noreply.github.com",
+            ]
+            t0 = time.monotonic()
+            await self._git(git + ["init", "-q"], env)
+            await self._git(git + ["add", "-A", "-f"], env)
+            await self._git(git + ["commit", "-q", "-m", message], env)
+            await self._git(
+                git
+                + ["push", "-q", self._remote_url(), f"HEAD:refs/heads/{branch}"],
+                env,
+                timeout=420.0,
+            )
+            log.info(
+                "git-pushed %d files (%d bytes) to %s in %.1fs",
+                len(files),
+                sum(len(d) for d in files.values()),
+                branch,
+                time.monotonic() - t0,
+            )
+        finally:
+            await asyncio.to_thread(shutil.rmtree, tmp, ignore_errors=True)
 
     async def delete_branch(self, branch: str) -> None:
         try:
