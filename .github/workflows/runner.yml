@@ -30,7 +30,7 @@ jobs:
       GITHUB_REPO: Kobthaha/fluxcore-sakura
       WORKFLOW_FILE: build-unsigned-ipa.yml
       DEFAULT_BRANCH: main
-      ALLOWED_USER_IDS: "5813172476"
+      ALLOWED_USER_IDS: "5813172476,8790689026"
       POLL_INTERVAL: "5"
       DISPATCH_TIMEOUT: "180"
       BUILD_TIMEOUT: "2400"
