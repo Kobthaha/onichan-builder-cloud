@@ -1,4 +1,4 @@
-"""Environment configuration for the IPA build bot."""
+"""Environment configuration for the IPA / APK / EXE build bot."""
 
 from __future__ import annotations
 
@@ -47,6 +47,8 @@ class Config:
     upload_branch: str
     eta_fallback: float
     apk_eta_fallback: float
+    exe_workflow: str = "build-exe.yml"
+    exe_eta_fallback: float = 300.0
     ai_base_url: str = "http://127.0.0.1:11434/v1"
     ai_api_key: str = ""
     ai_model: str = ""
@@ -99,6 +101,8 @@ class Config:
             upload_branch=_optional("UPLOAD_BRANCH", "main"),
             eta_fallback=float(_optional("ETA_FALLBACK_SECONDS", "150")),
             apk_eta_fallback=float(_optional("APK_ETA_FALLBACK_SECONDS", "240")),
+            exe_workflow=_optional("EXE_WORKFLOW", "build-exe.yml"),
+            exe_eta_fallback=float(_optional("EXE_ETA_FALLBACK_SECONDS", "300")),
             ai_base_url=_optional("AI_BASE_URL", "http://127.0.0.1:11434/v1"),
             ai_api_key=os.environ.get("AI_API_KEY", "").strip(),
             ai_model=_optional("AI_MODEL", ""),

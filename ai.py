@@ -30,6 +30,7 @@ TEXT_EXTS = SOURCE_EXTS | DOC_EXTS | {
     ".gradle", ".xml", ".plist", ".json", ".yml", ".yaml", ".toml", ".ini", ".cfg",
     ".conf", ".properties", ".pro", ".pbxproj", ".xcconfig", ".entitlements", ".strings",
     ".env", ".gitignore", ".mk", ".cmake", ".bat", ".cmd",
+    ".sln", ".csproj", ".fsproj", ".vbproj", ".vcxproj", ".props", ".targets",
 }
 
 # Build manifests come first, then real source code, config, docs last. Docs used
@@ -40,7 +41,9 @@ PRIORITY_NAMES = {
     "AndroidManifest.xml", "main.swift", "AppDelegate.swift",
     "SceneDelegate.swift", "MainActivity.kt", "MainActivity.java", "main.dart",
     "index.js", "index.ts", "pubspec.yaml", "package.json", "requirements.txt",
-    "CMakeLists.txt", "Makefile",
+    "CMakeLists.txt", "Makefile", "Cargo.toml", "go.mod", "pyproject.toml",
+    "setup.py", "Program.cs", "App.xaml.cs", "main.cs", "main.c", "main.cpp",
+    "main.go", "main.py", "app.py",
 }
 
 MAX_FILE_CHARS = 6000

@@ -1,17 +1,18 @@
 # tg-ipa-bot
 
-Bot Telegram: nhận lệnh → gọi `workflow_dispatch` trên GitHub Actions → theo dõi run → tải artifact → gửi file `.ipa` / `.tipa` / `.apk` về chat.
+Bot Telegram: nhận lệnh → gọi `workflow_dispatch` trên GitHub Actions → theo dõi run → tải artifact → gửi file `.ipa` / `.tipa` / `.apk` / `.exe` về chat.
 
 ## Thành phần
 
 | file | việc |
 |---|---|
-| `bot.py` | aiogram 3: lệnh, allowlist, tự nhận diện iOS/Android, đọc/sửa source bằng AI, theo dõi run, gửi artifact |
+| `bot.py` | aiogram 3: lệnh, allowlist, tự nhận diện iOS/Android/Windows, đọc/sửa source bằng AI, theo dõi run, gửi artifact |
 | `ai.py` | client OpenAI-compatible + dựng context source cho AI đọc/sửa |
 | `github_api.py` | GitHub REST: dispatch, poll run, list artifact, tải zip |
 | `config.py` | đọc và kiểm tra biến môi trường |
 | `workflows/build-ipa.yml` | workflow iOS (runner macOS), đẩy vào repo nhận file khi gửi zip |
 | `workflows/build-apk.yml` | workflow Android (runner Ubuntu, Gradle + JDK 17), đẩy vào repo nhận file khi gửi zip |
+| `workflows/build-exe.yml` | workflow Windows (runner `windows-latest`), tự nhận diện .NET/C#/F#/VB, MSBuild/C++, CMake, Rust, Go, Python (PyInstaller) hoặc C/C++ đơn file → `.exe` |
 
 ## 1. Bot Telegram
 
@@ -65,8 +66,10 @@ copy .env.example .env
 | `UPLOAD_REPO` | không | repo nhận file zip (mặc định `Kobthaha/ipa-builds`) |
 | `UPLOAD_WORKFLOW` | không | `build-ipa.yml` |
 | `APK_WORKFLOW` | không | `build-apk.yml` |
+| `EXE_WORKFLOW` | không | `build-exe.yml` |
 | `ETA_FALLBACK_SECONDS` | không | `150` |
 | `APK_ETA_FALLBACK_SECONDS` | không | `240` |
+| `EXE_ETA_FALLBACK_SECONDS` | không | `300` |
 | `AI_BASE_URL` | không | `http://127.0.0.1:11434/v1` (Ollama local) |
 | `AI_API_KEY` | không | trống — Ollama không cần; endpoint khác thì điền key |
 | `AI_MODEL` | không | trống = tắt AI; vd `dolphin3:8b` |
@@ -101,7 +104,8 @@ Luồng: gửi `.zip` → bot tải file → **AI đọc source, tóm tắt** (p
 - iOS (`IPA`): bấm `🚀 Build IPA` → trả về `.ipa` chưa ký.
 - iOS (`TIPA`): bấm `🧩 Build TIPA` → cùng bản build nhưng gói `.tipa` (thực chất là `.ipa` đổi đuôi) để cài trực tiếp bằng TrollStore.
 - Android (`APK`): bấm `🚀 Build APK` → trả về `.apk` debug.
-- `🚀 Bắt đầu build` trước đây được thay bằng nút theo loại máy: iOS có 2 nút `🚀 Build IPA` + `🧩 Build TIPA`, Android có `🚀 Build APK`.
+- Windows (`EXE`): bấm `🖥 Build EXE` → trả về `.exe`.
+- `🚀 Bắt đầu build` trước đây được thay bằng nút theo loại máy: iOS có 2 nút `🚀 Build IPA` + `🧩 Build TIPA`, Android có `🚀 Build APK`, Windows có `🖥 Build EXE`.
 - `✏️ Chỉnh sửa source` — nhắn yêu cầu tự nhiên (đổi tên app, bundle id, màu, thêm chức năng...); AI trả các thay đổi, bot áp dụng, báo file đã sửa kèm số dòng +/−, rồi hỏi sửa tiếp hay build.
 - `🔄 Đọc lại source` — phân tích lại từ đầu.
 - `❌ Huỷ` — bỏ project đang chờ.
@@ -141,16 +145,18 @@ Thả một file `.zip` vào chat bot. Bot tự nhận diện loại project:
 
 - **iOS** — có `.xcodeproj`, `.xcworkspace` hoặc `Package.swift` → build `.ipa` hoặc `.tipa` (TrollStore).
 - **Android** — có `settings.gradle(.kts)` hoặc `build.gradle(.kts)` → build `.apk`.
-- Zip có cả hai (React Native, Flutter, ...) → bot chọn Android để build APK.
+- **Windows** — có `.sln`, `.csproj`, `.fsproj`, `.vbproj`, `.vcxproj`, `CMakeLists.txt`, `Cargo.toml`, `go.mod`, `pyproject.toml`, `requirements.txt` hoặc source `.py`/`.c`/`.cc`/`.cpp`/`.cxx`/`.go` → build `.exe`.
+- Zip có nhiều loại (React Native, Flutter, ...) → bot ưu tiên Android, rồi iOS, rồi Windows.
 
 Luồng xử lý:
 
 1. Bot tải file từ Telegram (tối đa 90 MB mỗi `.zip` khi dùng Bot API local; Bot API công khai chỉ tải được 20 MB), bỏ `__MACOSX`, `.DS_Store`, chặn đường dẫn `..`, tối đa 4000 file / 400 MB sau giải nén.
-2. AI đọc source + hỏi chỉnh sửa (xem mục trên); bấm «🚀 Build IPA», «🧩 Build TIPA» hoặc «🚀 Build APK» để chốt source.
-3. Đẩy toàn bộ sang repo `UPLOAD_REPO` (`Kobthaha/ipa-builds`, private) thành nhánh `upload-<epoch>`, kèm workflow `build-ipa.yml` hoặc `build-apk.yml`.
+2. AI đọc source + hỏi chỉnh sửa (xem mục trên); bấm «🚀 Build IPA», «🧩 Build TIPA», «🚀 Build APK» hoặc «🖥 Build EXE» để chốt source.
+3. Đẩy toàn bộ sang repo `UPLOAD_REPO` (`Kobthaha/ipa-builds`, private) thành nhánh `upload-<epoch>`, kèm workflow `build-ipa.yml`, `build-apk.yml` hoặc `build-exe.yml`.
 4. Dispatch workflow tương ứng trên nhánh đó:
    - IPA/TIPA: tìm `.xcworkspace`/`.xcodeproj`, scheme đầu tiên, build unsigned (`CODE_SIGNING_ALLOWED=NO`) rồi đóng gói `.ipa`; workflow tạo thêm bản sao `.tipa` từ cùng Payload (artifact `ipa-*` và `tipa-*`), bot gửi đúng loại đã chọn.
    - APK: tìm project Gradle (gồm cả `android/settings.gradle`), dùng `./gradlew` nếu có, không thì tải Gradle 8.7; chạy `assembleDebug` với JDK 17 + Android SDK có sẵn trên runner; lấy APK lớn nhất trong `build/outputs/apk`.
+   - EXE: chạy trên `windows-latest`, tự chọn chuỗi build theo project — .NET (`dotnet publish` single-file self-contained win-x64), MSBuild (`.sln`/`.vcxproj`), CMake, Cargo, Go, Python (PyInstaller `--onefile`) hoặc C/C++ đơn file bằng `cl.exe`; kiểm tra header `MZ` và upload artifact `exe-*`.
 5. Bot theo dõi tiến độ (dò nhanh 3 giây lúc chờ runner, sau đó theo `POLL_INTERVAL`), báo ETA (trung vị 5 run thành công gần nhất của workflow đó, cache 2 phút, chưa có lịch sử thì dùng fallback), rồi gửi lại file vào chat kèm caption `✅ Build xong!`.
 6. Sau khi run kết thúc, bot tự xoá nhánh `upload-<epoch>` khỏi repo nhận file (artifact vẫn nằm ở run) để repo không phình rác.
 7. Đẩy file nhanh: file text UTF-8 ≤ 512 KB đi kèm trực tiếp trong một request tạo tree (tối đa 8 MB), file nhị phân/lớn hơn mới tạo blob riêng (12 request song song) — giảm từ hàng trăm request xuống vài request cho project thường.
@@ -164,7 +170,7 @@ Workflow build đã đẩy sẵn lên nhánh `main` của repo nhận file để
   `🔨 Build repo` · `📁 Gửi file .zip` · `📚 Dự án đã lưu` · `📊 Trạng thái` · `❌ Huỷ build` · `❓ Hướng dẫn` · `🆔 ID của tôi`
 - `/start` mở màn hình chào, `/help` là hướng dẫn đầy đủ, `/projects` mở danh sách dự án đã lưu để mở lại hoặc dọn.
 - Tin nhắn không lộ link GitHub, tên repo, tên workflow hay tên nhánh; ETA ghi rõ giờ dự kiến xong.
-- Trạng thái build được dịch: Đang chờ runner / Đang build / Thành công / Thất bại / Đã huỷ / Quá giờ; tiêu đề ghi rõ `Build IPA` hoặc `Build APK`.
+- Trạng thái build được dịch: Đang chờ runner / Đang build / Thành công / Thất bại / Đã huỷ / Quá giờ; tiêu đề ghi rõ `Build IPA`, `Build TIPA`, `Build APK` hoặc `Build EXE`.
 - Tên và mô tả bot, danh sách lệnh trong menu Telegram đều đặt tiếng Việt qua Bot API.
 
 ## Lệnh
@@ -191,6 +197,7 @@ Bot API công khai giới hạn bot tải file tối đa 20 MB. Bot hỗ trợ c
 
 - IPA/TIPA không ký: không cài trực tiếp được qua App Store; phải re-sign qua Sideloadly / AltStore, hoặc cài `.tipa` trực tiếp bằng TrollStore.
 - APK là bản debug, ký bằng debug keystore: cài trực tiếp lên Android được, không upload lên store.
+- EXE build theo đúng stack nhận diện; project cần toolchain riêng (Unity, Unreal, game engine, driver WDK, UWP/WinUI phức tạp) có thể cần chỉnh workflow. Artifact EXE tự chứa runtime tùy stack (.NET self-contained, Go/Rust native, PyInstaller onefile).
 - Bot API công khai upload trần khoảng 50 MB và tải file tối đa 20 MB. Với Bot API local (cloud runner bật sẵn): nhận `.zip` tới 90 MB, gửi artifact tới 200 MB (`MAX_DOWNLOAD_MB`), upload trần 2000 MB.
 - Runner macOS tính phút Actions gấp 10 lần runner Linux; APK dùng runner Ubuntu nên rẻ và nhanh hơn.
 - Artifact hết hạn sau 3 ngày; muốn bản mới thì build lại.

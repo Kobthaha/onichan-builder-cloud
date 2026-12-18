@@ -1,4 +1,4 @@
-"""Bot Telegram: build IPA / APK qua GitHub Actions, giao diện tiếng Việt."""
+"""Bot Telegram: build IPA / TIPA / APK / EXE qua GitHub Actions, giao diện tiếng Việt."""
 
 from __future__ import annotations
 
@@ -64,6 +64,9 @@ FILE_LOOKUP_TIMEOUT = 600
 UPLOAD_REQUEST_TIMEOUT = 600
 DEFAULT_INPUTS: dict[str, str] = {}
 ANDROID_GRADLE_FILES = ("settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts")
+WINDOWS_PROJECT_EXTS = (".sln", ".csproj", ".fsproj", ".vbproj", ".vcxproj")
+WINDOWS_PROJECT_FILES = ("CMakeLists.txt", "Cargo.toml", "go.mod", "pyproject.toml", "requirements.txt")
+WINDOWS_SOURCE_EXTS = (".py", ".c", ".cc", ".cpp", ".cxx", ".go")
 BASE_DIR = Path(__file__).resolve().parent
 WORKFLOWS_DIR = BASE_DIR / "workflows"
 PROJECTS_ROOT = BASE_DIR / "data" / "projects"
@@ -223,12 +226,18 @@ def fmt_clock(moment: datetime) -> str:
 
 def run_kind(run: dict) -> str:
     marker = f"{run.get('path') or ''} {run.get('name') or ''}".lower()
-    return "APK" if "apk" in marker else "IPA"
+    if "apk" in marker:
+        return "APK"
+    if "exe" in marker or "windows" in marker:
+        return "EXE"
+    return "IPA"
 
 
 def package_ext(kind: str) -> str:
     if kind == "APK":
         return ".apk"
+    if kind == "EXE":
+        return ".exe"
     if kind == "TIPA":
         return ".tipa"
     return ".ipa"
@@ -326,16 +335,41 @@ def collect_project(blob: bytes) -> tuple[str, dict[str, bytes]]:
         ".xcodeproj/" in p or ".xcworkspace/" in p or p.endswith("Package.swift") for p in files
     )
     has_android = any(p.rsplit("/", 1)[-1] in ANDROID_GRADLE_FILES for p in files)
-    if not has_ios and not has_android:
+    has_windows = any(
+        p.rsplit("/", 1)[-1].endswith(WINDOWS_PROJECT_EXTS)
+        or p.rsplit("/", 1)[-1] in WINDOWS_PROJECT_FILES
+        or p.lower().endswith(WINDOWS_SOURCE_EXTS)
+        for p in files
+    )
+    if not has_ios and not has_android and not has_windows:
         raise ValueError(
-            "trong zip không có project Xcode (.xcodeproj/.xcworkspace/Package.swift) "
-            "hoặc project Android (settings.gradle/build.gradle)"
+            "trong zip không có project Xcode (.xcodeproj/.xcworkspace/Package.swift), "
+            "project Android (settings.gradle/build.gradle) hoặc project Windows "
+            "(.sln/.csproj/.vcxproj/CMakeLists.txt/Cargo.toml/go.mod/.py)"
         )
-    # A zip carrying both (React Native, Flutter, ...) builds the Android side.
-    return ("android" if has_android else "ios"), files
+    # A zip carrying both Android and another stack builds the Android side.
+    if has_android:
+        return "android", files
+    if has_ios:
+        return "ios", files
+    return "windows", files
 
 
 def project_summary(files: dict[str, bytes], kind: str) -> str:
+    if kind == "windows":
+        markers = sorted({
+            p.rsplit("/", 1)[-1]
+            for p in files
+            if p.rsplit("/", 1)[-1].endswith(WINDOWS_PROJECT_EXTS)
+            or p.rsplit("/", 1)[-1] in WINDOWS_PROJECT_FILES
+        })
+        if not markers:
+            markers = sorted({
+                p.rsplit("/", 1)[-1]
+                for p in files
+                if p.lower().endswith(WINDOWS_SOURCE_EXTS)
+            })
+        return ", ".join(markers[:5]) or "Windows"
     if kind == "android":
         dirs = sorted({
             p.rsplit("/", 1)[0] if "/" in p else ""
@@ -360,12 +394,18 @@ def project_summary(files: dict[str, bytes], kind: str) -> str:
 
 
 def project_label(kind: str) -> str:
-    return "APK" if kind == "android" else "IPA / TIPA"
+    if kind == "android":
+        return "APK"
+    if kind == "windows":
+        return "EXE"
+    return "IPA / TIPA"
 
 
 def workflow_for(cfg: Config, kind: str, tipa: bool = False) -> tuple[str, str, float]:
     if kind == "android":
         return "APK", cfg.apk_workflow, cfg.apk_eta_fallback
+    if kind == "windows":
+        return "EXE", cfg.exe_workflow, cfg.exe_eta_fallback
     return ("TIPA" if tipa else "IPA"), cfg.upload_workflow, cfg.eta_fallback
 
 
@@ -478,11 +518,16 @@ def project_list_keyboard(projects: list[dict]) -> InlineKeyboardMarkup:
         pid = str(meta.get("id") or "")
         if not valid_pid(pid):
             continue
-        icon = "🤖" if meta.get("kind") == "android" else "🍏"
+        raw_kind = meta.get("kind")
+        if raw_kind == "android":
+            icon, kind = "🤖", "APK"
+        elif raw_kind == "windows":
+            icon, kind = "🖥", "EXE"
+        else:
+            icon, kind = "🍏", "IPA/TIPA"
         name = str(meta.get("name") or "project").strip() or "project"
         if len(name) > 26:
             name = name[:25] + "…"
-        kind = "APK" if meta.get("kind") == "android" else "IPA/TIPA"
         label = f"{icon} {name} • {kind} • {int(meta.get('files') or 0)} file"
         rows.append(
             [
@@ -520,6 +565,10 @@ def project_keyboard(pending: PendingProject, ai_ready: bool) -> InlineKeyboardM
     if pending.kind == "android":
         build_row = [
             InlineKeyboardButton(text="🚀 Build APK", callback_data=f"p:build:{pending.sid}")
+        ]
+    elif pending.kind == "windows":
+        build_row = [
+            InlineKeyboardButton(text="🖥 Build EXE", callback_data=f"p:build:{pending.sid}")
         ]
     else:
         build_row = [
@@ -684,13 +733,14 @@ def load_saved(chat_id: int, pid: str) -> PendingProject | None:
     except (OSError, zipfile.BadZipFile, ValueError):
         log.exception("saved project %s/%s unreadable", chat_id, pid)
         return None
-    kind = str(meta.get("kind") or "ios")
+    raw_kind = str(meta.get("kind") or "ios")
+    kind = raw_kind if raw_kind in ("android", "ios", "windows") else "ios"
     analysis = meta.get("analysis")
     return PendingProject(
         sid=pid,
         chat_id=chat_id,
         zip_name=str(meta.get("name") or "project.zip"),
-        kind=kind if kind in ("android", "ios") else "ios",
+        kind=kind,
         files=files,
         project_line=str(meta.get("project_line") or project_summary(files, kind)),
         analysis=analysis if isinstance(analysis, dict) else None,
@@ -1056,7 +1106,7 @@ async def deliver(
         )
         return
 
-    prefix = {"TIPA": "tipa-", "IPA": "ipa-", "APK": "apk-"}.get(kind, "")
+    prefix = {"TIPA": "tipa-", "IPA": "ipa-", "APK": "apk-", "EXE": "exe-"}.get(kind, "")
     matching = [
         a for a in artifacts
         if prefix and str(a.get("name") or "").startswith(prefix)
@@ -1398,9 +1448,10 @@ HELP_TEXT = (
     "2️⃣ <b>Build từ file zip</b> — bấm «📁 Gửi file .zip» rồi đính kèm một file .zip:\n"
     "   • Project Xcode (<code>.xcodeproj</code>, <code>.xcworkspace</code>, <code>Package.swift</code>) → trả về <code>.ipa</code> hoặc <code>.tipa</code> (TrollStore).\n"
     "   • Project Android dùng Gradle (<code>settings.gradle</code>, <code>build.gradle</code>, <code>gradlew</code>) → trả về <code>.apk</code>.\n"
+    "   • Project Windows (<code>.sln</code>, <code>.csproj</code>, <code>.vcxproj</code>, <code>CMakeLists.txt</code>, <code>Cargo.toml</code>, <code>go.mod</code>, <code>pyproject.toml</code>, <code>requirements.txt</code>, source <code>.py</code>/<code>.c</code>/<code>.cpp</code>/<code>.go</code>) → trả về <code>.exe</code>.\n"
     "   • 🧠 AI đọc source, tóm tắt project và hỏi có muốn sửa gì không trước khi build.\n"
     "     Bấm «✏️ Chỉnh sửa source» rồi nhắn yêu cầu (đổi tên app, bundle id, giao diện, thêm chức năng...).\n"
-    "     AI sửa source, báo file đã đổi; xong bấm «🚀 Build IPA» hoặc «🧩 Build TIPA» (Android: «🚀 Build APK»).\n"
+    "     AI sửa source, báo file đã đổi; xong bấm «🚀 Build IPA» hoặc «🧩 Build TIPA» (Android: «🚀 Build APK», Windows: «🖥 Build EXE»).\n"
     "   • TIPA là bản IPA đổi đuôi <code>.tipa</code> để cài trực tiếp bằng TrollStore.\n"
     "   Bot tự nhận diện, đưa code lên máy chủ build, báo tiến độ + giờ dự kiến xong rồi gửi file về chat.\n\n"
     "3️⃣ <b>Dự án đã lưu</b> — mỗi file .zip gửi lên được lưu lại kèm phân tích + chỉnh sửa.\n"
@@ -1411,7 +1462,7 @@ HELP_TEXT = (
     f"• File .zip gửi qua Telegram tối đa {ZIP_DOWNLOAD_CAP // 1048576} MB.\n"
     "• IPA/TIPA là bản <b>chưa ký</b> — cần tự ký lại (Sideloadly / AltStore / TrollStore) mới cài được.\n"
     "• APK build ở bản <b>debug</b>, ký bằng debug key, cài trực tiếp lên Android.\n"
-    "• IPA/TIPA build bằng máy macOS (~1–3 phút), APK build bằng máy Linux (~2–5 phút).\n"
+    "• IPA/TIPA build bằng máy macOS (~1–3 phút), APK build bằng máy Linux (~2–5 phút), EXE build bằng máy Windows (~2–6 phút).\n"
 )
 
 
@@ -1419,10 +1470,10 @@ HELP_TEXT = (
 async def cmd_start(message: Message) -> None:
     await message.answer(
         "👋 <b>Chào bạn! Gửi file .zip vào đây là bot tự đọc source rồi build.</b>\n\n"
-        "📁 <b>Bước 1:</b> bấm nút 📎 và gửi file <b>.zip</b> chứa project Xcode hoặc project Android\n"
+        "📁 <b>Bước 1:</b> bấm nút 📎 và gửi file <b>.zip</b> chứa project Xcode, Android hoặc Windows\n"
         "🧠 <b>Bước 2:</b> AI đọc source, tóm tắt project và hỏi có muốn sửa gì trước khi build không\n"
-        "🔨 <b>Bước 3:</b> bấm «🚀 Build IPA» / «🧩 Build TIPA» / «🚀 Build APK» (hoặc sửa trước bằng «✏️ Chỉnh sửa source»)\n"
-        "⏳ <b>Bước 4:</b> bot báo tiến độ + giờ dự kiến xong rồi gửi file <b>.ipa</b> / <b>.tipa</b> / <b>.apk</b>\n\n"
+        "🔨 <b>Bước 3:</b> bấm «🚀 Build IPA» / «🧩 Build TIPA» / «🚀 Build APK» / «🖥 Build EXE» (hoặc sửa trước bằng «✏️ Chỉnh sửa source»)\n"
+        "⏳ <b>Bước 4:</b> bot báo tiến độ + giờ dự kiến xong rồi gửi file <b>.ipa</b> / <b>.tipa</b> / <b>.apk</b> / <b>.exe</b>\n\n"
         "📚 File gửi lên được lưu vào «📚 Dự án đã lưu» — bấm để mở lại hoặc dọn dự án cũ.\n"
         "Muốn build repo có sẵn thì bấm «🔨 Build repo».",
         reply_markup=main_keyboard(),
@@ -1471,6 +1522,7 @@ async def on_zip_button(message: Message) -> None:
         "📁 Bấm nút đính kèm (📎), chọn file <b>.zip</b> rồi gửi vào đây.\n"
         "• Project Xcode (<code>.xcodeproj</code> / <code>.xcworkspace</code>) → bot trả về <code>.ipa</code> hoặc <code>.tipa</code> (TrollStore).\n"
         "• Project Android (<code>settings.gradle</code> / <code>build.gradle</code>) → bot trả về <code>.apk</code>.\n"
+        "• Project Windows (<code>.sln</code> / <code>.csproj</code> / <code>.vcxproj</code> / <code>CMakeLists.txt</code> / <code>Cargo.toml</code> / <code>go.mod</code> / <code>.py</code>) → bot trả về <code>.exe</code>.\n"
         "🧠 AI sẽ đọc source, báo thông tin chi tiết và hỏi có cần chỉnh sửa gì trước khi build không."
     )
 
@@ -1719,7 +1771,7 @@ async def on_document(
     zip_name = doc.file_name or "upload.zip"
     if not zip_name.lower().endswith(".zip"):
         await message.answer(
-            "⚠️ Chỉ nhận file <b>.zip</b> chứa project Xcode hoặc project Android."
+            "⚠️ Chỉ nhận file <b>.zip</b> chứa project Xcode, Android hoặc Windows."
         )
         return
     if ghu is None or not cfg.upload_repo:
@@ -1795,7 +1847,7 @@ async def on_project_callback(
     message_id = cb.message.message_id if cb.message is not None else None
 
     if action in ("build", "tipa"):
-        if action == "tipa" and pending.kind == "android":
+        if action == "tipa" and pending.kind != "ios":
             await cb.answer("TIPA chỉ dùng cho project iOS.", show_alert=True)
             return
         if ghu is None or not cfg.upload_repo:
@@ -1930,7 +1982,8 @@ async def on_projects_callback(
             return
         await cb.answer()
         name = html.escape(str(meta.get("name") or "project"))
-        kind = "APK" if meta.get("kind") == "android" else "IPA/TIPA"
+        raw_kind = str(meta.get("kind") or "ios")
+        kind = "APK" if raw_kind == "android" else "EXE" if raw_kind == "windows" else "IPA/TIPA"
         text = (
             "🧹 <b>Dọn dự án này?</b>\n\n"
             f"📦 <b>{name}</b> • {kind} • {int(meta.get('files') or 0)} file\n"

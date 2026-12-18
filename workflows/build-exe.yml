@@ -1,0 +1,406 @@
+name: build-exe
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-exe-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Detect and build EXE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = (Get-Location).Path
+          $log = Join-Path $env:RUNNER_TEMP "build.log"
+          $outDir = Join-Path $env:RUNNER_TEMP "exe-out"
+          $skip = '\\(\.git|node_modules)(\\|$)'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Set-Content -Path $log -Value "== ONICHAN EXE build ==" -Encoding utf8
+
+          function Log([string]$Message) {
+              Write-Host $Message
+              Add-Content -Path $log -Value $Message -Encoding utf8
+          }
+
+          function Invoke-Checked {
+              param([string]$FilePath, [string[]]$Arguments)
+              $ErrorActionPreference = "Continue"
+              & $FilePath @Arguments 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log -Append
+              $code = $LASTEXITCODE
+              if ($code -ne 0) {
+                  throw "$FilePath failed with exit code $code"
+              }
+          }
+
+          function Find-Markers {
+              param([string[]]$Patterns)
+              $found = @()
+              foreach ($pattern in $Patterns) {
+                  $found += @(Get-ChildItem -LiteralPath $root -Recurse -File -Filter $pattern -ErrorAction SilentlyContinue |
+                      Where-Object { $_.FullName -notmatch $skip })
+              }
+              return @($found | Sort-Object FullName -Unique)
+          }
+
+          function Find-Marker {
+              param([string]$Pattern)
+              return @(Find-Markers @($Pattern) | Select-Object -First 1)
+          }
+
+          function Copy-BuiltExe {
+              param([string]$SearchRoot, [string]$Exclude = '\\(CMakeFiles|obj|packages|node_modules)\\')
+              $items = @(Get-ChildItem -LiteralPath $SearchRoot -Recurse -File -Filter *.exe -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -notmatch $Exclude })
+              if ($items.Count -eq 0) {
+                  throw "no .exe produced under $SearchRoot"
+              }
+              $best = $items | Sort-Object @{Expression = 'LastWriteTimeUtc'; Descending = $true}, @{Expression = 'Length'; Descending = $true} | Select-Object -First 1
+              $dest = Join-Path $outDir $best.Name
+              Copy-Item -LiteralPath $best.FullName -Destination $dest -Force
+              Log "Collected exe: $($best.FullName) ($($best.Length) bytes) -> $dest"
+          }
+
+          function Get-VsWhere {
+              $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+              if (-not (Test-Path -LiteralPath $vswhere)) {
+                  throw "vswhere.exe not found"
+              }
+              return $vswhere
+          }
+
+          function Invoke-MSBuild {
+              param([string]$ProjectPath)
+              $vswhere = Get-VsWhere
+              $msbuild = @(& $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe') | Select-Object -First 1
+              if (-not $msbuild) {
+                  throw "MSBuild not found"
+              }
+              $msbuild = "$msbuild".Trim()
+              Log "MSBuild: $msbuild"
+              foreach ($platform in @("x64", "Win32", "AnyCPU")) {
+                  Log "MSBuild target=$ProjectPath platform=$platform"
+                  $ErrorActionPreference = "Continue"
+                  & $msbuild $ProjectPath /nologo /m /p:Configuration=Release "/p:Platform=$platform" 2>&1 |
+                      ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log -Append
+                  $code = $LASTEXITCODE
+                  if ($code -eq 0) {
+                      return
+                  }
+                  Log "MSBuild platform=$platform exited with code $code"
+              }
+              throw "MSBuild failed for $ProjectPath"
+          }
+
+          $built = $false
+
+          # 1. C# / F# / VB .NET projects.
+          $dotnetProjects = @(Find-Markers @("*.csproj", "*.fsproj", "*.vbproj"))
+          if ($dotnetProjects.Count -gt 0) {
+              $scored = foreach ($project in $dotnetProjects) {
+                  $text = Get-Content -LiteralPath $project.FullName -Raw -ErrorAction SilentlyContinue
+                  if ($null -eq $text) { $text = "" }
+                  $score = 0
+                  if ($text -match '<OutputType>\s*(Exe|WinExe)\s*</OutputType>') { $score += 100 }
+                  if ($text -match 'Microsoft\.NET\.Sdk') { $score += 10 }
+                  if ($project.BaseName -match '(?i)(test|tests|spec)') { $score -= 60 }
+                  if ($project.BaseName -match '(?i)^(app|main|console|client|game|demo|program)$') { $score += 5 }
+                  [pscustomobject]@{ File = $project; Score = $score }
+              }
+              $bestProject = $scored |
+                  Sort-Object @{Expression = { $_.Score }; Descending = $true}, @{Expression = { $_.File.FullName }; Descending = $false} |
+                  Select-Object -First 1
+              $project = $bestProject.File
+              $projectText = Get-Content -LiteralPath $project.FullName -Raw -ErrorAction SilentlyContinue
+              if ($null -eq $projectText) { $projectText = "" }
+              Log "Detected .NET project: $($project.FullName)"
+              if ($projectText -match '<Project[^>]*\sSdk\s*=') {
+                  $publishDir = Join-Path $env:RUNNER_TEMP "dotnet-out"
+                  New-Item -ItemType Directory -Force -Path $publishDir | Out-Null
+                  Invoke-Checked "dotnet" @(
+                      "publish", $project.FullName, "-c", "Release", "-r", "win-x64",
+                      "--self-contained", "true", "-p:PublishSingleFile=true",
+                      "-p:IncludeNativeLibrariesForSelfExtract=true",
+                      "-p:DebugType=None", "-p:DebugSymbols=false", "-o", $publishDir
+                  )
+                  Copy-BuiltExe -SearchRoot $publishDir
+              } else {
+                  Invoke-MSBuild -ProjectPath $project.FullName
+                  Copy-BuiltExe -SearchRoot $root
+              }
+              $built = $true
+          }
+
+          # 2. Visual Studio solutions and C++ vcxproj.
+          if (-not $built) {
+              $msTargets = @(Find-Markers @("*.sln", "*.vcxproj"))
+              if ($msTargets.Count -gt 0) {
+                  $sln = $msTargets | Where-Object { $_.Extension -ieq ".sln" } | Select-Object -First 1
+                  $target = if ($sln) { $sln } else { $msTargets[0] }
+                  Log "Detected MSBuild target: $($target.FullName)"
+                  Invoke-MSBuild -ProjectPath $target.FullName
+                  Copy-BuiltExe -SearchRoot $root
+                  $built = $true
+              }
+          }
+
+          # 3. CMake projects.
+          if (-not $built) {
+              $cmakeFile = Find-Marker "CMakeLists.txt"
+              if ($cmakeFile) {
+                  $srcDir = Split-Path -Parent $cmakeFile.FullName
+                  $buildDir = Join-Path $env:RUNNER_TEMP "cmake-build"
+                  Log "Detected CMake project: $srcDir"
+                  Invoke-Checked "cmake" @("-S", $srcDir, "-B", $buildDir, "-A", "x64", "-DCMAKE_BUILD_TYPE=Release")
+                  Invoke-Checked "cmake" @("--build", $buildDir, "--config", "Release", "--parallel")
+                  Copy-BuiltExe -SearchRoot $buildDir
+                  $built = $true
+              }
+          }
+
+          # 4. Rust / Cargo projects.
+          if (-not $built) {
+              $cargoFile = Find-Marker "Cargo.toml"
+              if ($cargoFile) {
+                  $cargoDir = Split-Path -Parent $cargoFile.FullName
+                  $cargoTarget = Join-Path $env:RUNNER_TEMP "cargo-target"
+                  $env:CARGO_TARGET_DIR = $cargoTarget
+                  Log "Detected Cargo project: $cargoDir"
+                  Invoke-Checked "cargo" @("build", "--release", "--manifest-path", $cargoFile.FullName)
+                  $releaseDir = Join-Path $cargoTarget "release"
+                  $exes = @(Get-ChildItem -LiteralPath $releaseDir -File -Filter *.exe -ErrorAction SilentlyContinue)
+                  if ($exes.Count -eq 0) {
+                      throw "cargo build produced no .exe in $releaseDir"
+                  }
+                  $exe = $exes | Sort-Object Length -Descending | Select-Object -First 1
+                  Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $outDir $exe.Name) -Force
+                  Log "Collected exe: $($exe.FullName) ($($exe.Length) bytes)"
+                  $built = $true
+              }
+          }
+
+          # 5. Go modules / standalone Go sources.
+          if (-not $built) {
+              $goMod = Find-Marker "go.mod"
+              if ($goMod) {
+                  $modDir = Split-Path -Parent $goMod.FullName
+                  $goFiles = @(Get-ChildItem -LiteralPath $modDir -Recurse -File -Filter *.go -ErrorAction SilentlyContinue |
+                      Where-Object { $_.FullName -notmatch $skip -and $_.Name -notmatch '_test\.go$' } |
+                      Sort-Object FullName)
+                  $mainDir = $null
+                  foreach ($goFile in $goFiles) {
+                      $goText = Get-Content -LiteralPath $goFile.FullName -Raw -ErrorAction SilentlyContinue
+                      if ($goText -match '(?m)^\s*package\s+main\b') {
+                          $mainDir = Split-Path -Parent $goFile.FullName
+                          break
+                      }
+                  }
+                  if (-not $mainDir) {
+                      throw "no package main .go file found under $modDir"
+                  }
+                  Log "Detected Go module: $modDir (main dir: $mainDir)"
+                  Push-Location $mainDir
+                  try {
+                      Invoke-Checked "go" @("build", "-trimpath", "-ldflags=-s -w", "-o", (Join-Path $outDir "app.exe"), ".")
+                  } finally {
+                      Pop-Location
+                  }
+                  $built = $true
+              } else {
+                  $goSource = Find-Marker "*.go"
+                  if ($goSource) {
+                      $goDir = Split-Path -Parent $goSource.FullName
+                      $goFiles = @(Get-ChildItem -LiteralPath $goDir -File -Filter *.go -ErrorAction SilentlyContinue |
+                          Where-Object { $_.Name -notmatch '_test\.go$' } |
+                          ForEach-Object { $_.FullName } |
+                          Sort-Object)
+                      if ($goFiles.Count -eq 0) {
+                          throw "no .go source files found in $goDir"
+                      }
+                      Log "Detected Go source: $goDir"
+                      Push-Location $goDir
+                      try {
+                          $goArgs = @("build", "-trimpath", "-ldflags=-s -w", "-o", (Join-Path $outDir "app.exe")) + $goFiles
+                          Invoke-Checked "go" $goArgs
+                      } finally {
+                          Pop-Location
+                      }
+                      $built = $true
+                  }
+              }
+          }
+
+          # 6. Python projects via PyInstaller.
+          if (-not $built) {
+              $pySource = Find-Marker "*.py"
+              if ($pySource) {
+                  $pyMarkers = @(Find-Markers @("pyproject.toml", "requirements.txt"))
+                  $projectDir = if ($pyMarkers.Count -gt 0) { Split-Path -Parent $pyMarkers[0].FullName } else { Split-Path -Parent $pySource.FullName }
+                  Log "Detected Python project: $projectDir"
+                  Invoke-Checked "python" @("-m", "pip", "install", "--disable-pip-version-check", "--quiet", "pyinstaller")
+                  $req = @(Find-Markers @("requirements.txt")) | Select-Object -First 1
+                  if ($req) {
+                      Log "Installing Python requirements: $($req.FullName)"
+                      Invoke-Checked "python" @("-m", "pip", "install", "--disable-pip-version-check", "--quiet", "-r", $req.FullName)
+                  }
+                  $pyproject = @(Find-Markers @("pyproject.toml")) | Select-Object -First 1
+                  if ($pyproject) {
+                      Log "Installing Python project: $($pyproject.DirectoryName)"
+                      try {
+                          Invoke-Checked "python" @("-m", "pip", "install", "--disable-pip-version-check", "--quiet", "--no-input", $pyproject.DirectoryName)
+                      } catch {
+                          Log "WARN: pip install pyproject skipped: $($_.Exception.Message)"
+                      }
+                  }
+                  $rootPy = @(Get-ChildItem -LiteralPath $projectDir -File -Filter *.py -ErrorAction SilentlyContinue |
+                      Where-Object { $_.Name -notmatch '(?i)^(setup|conftest|test_.*|.*_test)\.py$' } |
+                      Sort-Object Name)
+                  $entry = $null
+                  foreach ($preferred in @("main.py", "app.py", "gui.py", "run.py", "__main__.py", "bot.py")) {
+                      $entry = $rootPy | Where-Object { $_.Name -ieq $preferred } | Select-Object -First 1
+                      if ($entry) { break }
+                  }
+                  if (-not $entry -and $rootPy.Count -gt 0) {
+                      $entry = $rootPy[0]
+                  }
+                  if (-not $entry) {
+                      $allPy = @(Get-ChildItem -LiteralPath $projectDir -Recurse -File -Filter *.py -ErrorAction SilentlyContinue |
+                          Where-Object { $_.FullName -notmatch $skip -and $_.FullName -notmatch '\\(build|dist|venv|\.venv|__pycache__)\\' -and $_.Name -notmatch '(?i)^(setup|conftest|test_.*|.*_test)\.py$' } |
+                          Sort-Object FullName)
+                      $entry = $allPy | Select-Object -First 1
+                  }
+                  if (-not $entry) {
+                      throw "no Python entry script found under $projectDir"
+                  }
+                  Log "Python entry: $($entry.FullName)"
+                  $pyiBuild = Join-Path $env:RUNNER_TEMP "pyi-build"
+                  $pyiSpec = Join-Path $env:RUNNER_TEMP "pyi-spec"
+                  New-Item -ItemType Directory -Force -Path $pyiBuild, $pyiSpec | Out-Null
+                  Push-Location (Split-Path -Parent $entry.FullName)
+                  try {
+                      Invoke-Checked "python" @(
+                          "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile",
+                          "--name", $entry.BaseName,
+                          "--distpath", $outDir,
+                          "--workpath", $pyiBuild,
+                          "--specpath", $pyiSpec,
+                          $entry.FullName
+                      )
+                  } finally {
+                      Pop-Location
+                  }
+                  $built = $true
+              }
+          }
+
+          # 7. Fallback: single-file C / C++ with MSVC.
+          if (-not $built) {
+              $cSources = @(Find-Markers @("*.cpp", "*.cc", "*.cxx", "*.c"))
+              if ($cSources.Count -gt 0) {
+                  $src = $cSources | Where-Object { $_.Name -match '(?i)^main\.(cpp|cc|cxx|c)$' } | Select-Object -First 1
+                  if (-not $src) {
+                      $src = $cSources[0]
+                  }
+                  Log "Detected C/C++ source: $($src.FullName)"
+                  $vswhere = Get-VsWhere
+                  $vsPath = @(& $vswhere -latest -products '*' -property installationPath) | Select-Object -First 1
+                  if (-not $vsPath) {
+                      throw "Visual Studio installation not found"
+                  }
+                  $vcvars = Join-Path "$vsPath".Trim() "VC\Auxiliary\Build\vcvars64.bat"
+                  if (-not (Test-Path -LiteralPath $vcvars)) {
+                      throw "vcvars64.bat not found at $vcvars"
+                  }
+                  $outExe = Join-Path $outDir ($src.BaseName + ".exe")
+                  $objDir = Join-Path $env:RUNNER_TEMP "cl-obj"
+                  New-Item -ItemType Directory -Force -Path $objDir | Out-Null
+                  Log "Building with cl.exe: $($src.FullName)"
+                  Push-Location $objDir
+                  try {
+                      $cmdLine = 'call "' + $vcvars + '" >nul && cl /nologo /O2 /EHsc /Fe:"' + $outExe + '" "' + $src.FullName + '"'
+                      $ErrorActionPreference = "Continue"
+                      & cmd.exe /d /s /c $cmdLine 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log -Append
+                      $code = $LASTEXITCODE
+                  } finally {
+                      Pop-Location
+                  }
+                  if ($code -ne 0) {
+                      throw "cl.exe failed with exit code $code"
+                  }
+                  $built = $true
+              }
+          }
+
+          if (-not $built) {
+              throw "no supported Windows project found in repository"
+          }
+
+          $produced = @(Get-ChildItem -LiteralPath $outDir -File -Filter *.exe -ErrorAction SilentlyContinue)
+          if ($produced.Count -eq 0) {
+              throw "build finished but no .exe was produced"
+          }
+          $chosen = $produced | Sort-Object Length -Descending | Select-Object -First 1
+          Log "Build output: $($chosen.Name) ($($chosen.Length) bytes)"
+
+      - name: Collect EXE
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path $env:RUNNER_TEMP "exe-out"
+          $exe = Get-ChildItem -LiteralPath $outDir -File -Filter *.exe -ErrorAction SilentlyContinue |
+              Sort-Object Length -Descending | Select-Object -First 1
+          if (-not $exe) {
+              Write-Error "no .exe produced in $outDir"
+              exit 1
+          }
+          $stream = [System.IO.File]::OpenRead($exe.FullName)
+          try {
+              $header = New-Object byte[] 2
+              $read = $stream.Read($header, 0, 2)
+          } finally {
+              $stream.Close()
+          }
+          if ($read -ne 2 -or $header[0] -ne 0x4D -or $header[1] -ne 0x5A) {
+              Write-Error "$($exe.Name) is not a Windows PE executable (missing MZ header)"
+              exit 1
+          }
+          $stage = Join-Path $env:RUNNER_TEMP "artifact"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $dest = Join-Path $stage $exe.Name
+          Copy-Item -LiteralPath $exe.FullName -Destination $dest -Force
+          $size = (Get-Item -LiteralPath $dest).Length
+          Write-Host "EXE: $($exe.Name) ($size bytes)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "exe=$dest" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "name=$($exe.Name)" -Encoding utf8
+
+      - name: Upload EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: exe-${{ github.run_number }}
+          path: ${{ steps.package.outputs.exe }}
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+          retention-days: 3

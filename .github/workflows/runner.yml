@@ -40,9 +40,11 @@ jobs:
       UPLOAD_REPO: Kobthaha/ipa-builds
       UPLOAD_WORKFLOW: build-ipa.yml
       APK_WORKFLOW: build-apk.yml
+      EXE_WORKFLOW: build-exe.yml
       UPLOAD_BRANCH: main
       ETA_FALLBACK_SECONDS: "150"
       APK_ETA_FALLBACK_SECONDS: "240"
+      EXE_ETA_FALLBACK_SECONDS: "300"
       AI_BASE_URL: http://127.0.0.1:11434/v1
       AI_API_KEY: ""
       AI_MODEL: dolphin3:8b
