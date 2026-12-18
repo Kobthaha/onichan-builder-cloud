@@ -145,6 +145,41 @@ jobs:
               $built = $true
           }
 
+          # 1b. Single C# source files (no .csproj in the upload).
+          if (-not $built) {
+              $csSource = Find-Marker "*.cs"
+              if ($csSource) {
+                  $csDir = Split-Path -Parent $csSource.FullName
+                  $singleProj = Join-Path $env:RUNNER_TEMP "single-cs"
+                  $singlePublish = Join-Path $env:RUNNER_TEMP "single-cs-out"
+                  New-Item -ItemType Directory -Force -Path $singleProj, $singlePublish | Out-Null
+                  Get-ChildItem -LiteralPath $csDir -File -Filter *.cs -ErrorAction SilentlyContinue |
+                      Copy-Item -Destination $singleProj -Force
+                  $csprojPath = Join-Path $singleProj "Single.csproj"
+                  $csprojXml = @"
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net8.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+              <AssemblyName>$($csSource.BaseName)</AssemblyName>
+            </PropertyGroup>
+          </Project>
+          "@
+                  Set-Content -LiteralPath $csprojPath -Value $csprojXml -Encoding UTF8
+                  Log "Detected single C# source: $($csSource.FullName)"
+                  Invoke-Checked "dotnet" @(
+                      "publish", $csprojPath, "-c", "Release", "-r", "win-x64",
+                      "--self-contained", "true", "-p:PublishSingleFile=true",
+                      "-p:IncludeNativeLibrariesForSelfExtract=true",
+                      "-p:DebugType=None", "-p:DebugSymbols=false", "-o", $singlePublish
+                  )
+                  Copy-BuiltExe -SearchRoot $singlePublish
+                  $built = $true
+              }
+          }
+
           # 2. Visual Studio solutions and C++ vcxproj.
           if (-not $built) {
               $msTargets = @(Find-Markers @("*.sln", "*.vcxproj"))
