@@ -44,9 +44,11 @@ jobs:
       AI_BASE_URL: http://127.0.0.1:11434/v1
       AI_API_KEY: ""
       AI_MODEL: dolphin3:8b
-      AI_TIMEOUT: "600"
+      # CPU-only runner: ~5-6k prompt tokens take ~4-6 min; keep context small
+      # enough to finish inside AI_TIMEOUT on 4 vCPU.
+      AI_TIMEOUT: "1200"
       AI_MAX_TOKENS: "8192"
-      AI_CONTEXT_CHARS: "40000"
+      AI_CONTEXT_CHARS: "12000"
       AI_TEMPERATURE: "0.2"
       GITHUB_DATA_REPO: Kobthaha/onichan-builder-data
       DATA_BRANCH: main
