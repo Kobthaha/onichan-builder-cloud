@@ -101,18 +101,27 @@ class AI:
         *,
         system: str = SYSTEM_PROMPT,
         max_tokens: int | None = None,
+        json_mode: bool = True,
+        history: list[dict[str, str]] | None = None,
     ) -> str:
+        messages: list[dict[str, str]] = [{"role": "system", "content": system}]
+        for item in history or []:
+            if not isinstance(item, dict):
+                continue
+            role = item.get("role")
+            content = item.get("content")
+            if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+                messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": user})
         payload = {
             "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+            "messages": messages,
             "temperature": self.temperature,
             "max_tokens": max_tokens or self.max_tokens,
             "stream": False,
         }
-        if self._json_mode:
+        use_json = json_mode and self._json_mode
+        if use_json:
             payload["response_format"] = {"type": "json_object"}
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         last = "AI không trả lời"
@@ -128,7 +137,7 @@ class AI:
                             await asyncio.sleep(2 * (attempt + 1))
                             continue
                         raise AIError(last)
-                    if resp.status in (400, 422) and self._json_mode and (
+                    if resp.status in (400, 422) and use_json and (
                         "response_format" in body or "json_object" in body
                     ):
                         # Endpoint does not support JSON mode; drop it and ask again.
@@ -145,7 +154,7 @@ class AI:
                     raise AIError(f"AI trả dữ liệu lạ: {body[:200]}") from exc
                 if not isinstance(content, str) or not content.strip():
                     raise AIError("AI trả nội dung rỗng")
-                log.info("AI reply %d chars (json_mode=%s)", len(content), self._json_mode)
+                log.info("AI reply %d chars (json_mode=%s)", len(content), use_json)
                 return content
             except asyncio.TimeoutError as exc:
                 raise AIError(f"AI quá thời gian {int(self.timeout)} giây") from exc
