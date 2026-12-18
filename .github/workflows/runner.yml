@@ -1,0 +1,125 @@
+name: onichan-builder-runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      lifetime_seconds:
+        description: "Bot lifetime before self-chaining (seconds; default 18600)"
+        required: false
+        default: "18600"
+  schedule:
+    # Backup restart if the self-dispatch chain is ever broken (UTC).
+    - cron: "17 */6 * * *"
+
+concurrency:
+  group: onichan-builder-runner
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+      GITHUB_REPO: Kobthaha/fluxcore-sakura
+      WORKFLOW_FILE: build-unsigned-ipa.yml
+      DEFAULT_BRANCH: main
+      ALLOWED_USER_IDS: "5813172476"
+      POLL_INTERVAL: "5"
+      DISPATCH_TIMEOUT: "180"
+      BUILD_TIMEOUT: "2400"
+      MAX_DOWNLOAD_MB: "200"
+      UPLOAD_REPO: Kobthaha/ipa-builds
+      UPLOAD_WORKFLOW: build-ipa.yml
+      APK_WORKFLOW: build-apk.yml
+      UPLOAD_BRANCH: main
+      ETA_FALLBACK_SECONDS: "150"
+      APK_ETA_FALLBACK_SECONDS: "240"
+      AI_BASE_URL: http://127.0.0.1:11434/v1
+      AI_API_KEY: ""
+      AI_MODEL: dolphin3:8b
+      AI_TIMEOUT: "600"
+      AI_MAX_TOKENS: "8192"
+      AI_CONTEXT_CHARS: "40000"
+      AI_TEMPERATURE: "0.2"
+      GITHUB_DATA_REPO: Kobthaha/onichan-builder-data
+      DATA_BRANCH: main
+      SELF_REPO: Kobthaha/onichan-builder-cloud
+      SELF_WORKFLOW: runner.yml
+      SELF_REF: main
+      BOT_LIFETIME_SECONDS: ${{ github.event.inputs.lifetime_seconds || '18600' }}
+      SHUTDOWN_GRACE_SECONDS: "1200"
+      OLLAMA_HOST: 127.0.0.1:11434
+      OLLAMA_KEEP_ALIVE: 30m
+      OLLAMA_CONTEXT_LENGTH: "32768"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Cache Ollama models
+        uses: actions/cache@v4
+        with:
+          path: ~/.ollama/models
+          key: ollama-${{ runner.os }}-dolphin3-8b-v1
+          restore-keys: |
+            ollama-${{ runner.os }}-
+
+      - name: Install Ollama
+        run: |
+          set -euo pipefail
+          curl -fsSL https://ollama.com/install.sh | sh
+          ollama --version
+
+      - name: Run bot (Ollama + Telegram)
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h / /tmp || true
+          ollama serve > ollama-server.log 2>&1 &
+          OLLAMA_PID=$!
+          cleanup() {
+            kill "$OLLAMA_PID" 2>/dev/null || true
+            wait "$OLLAMA_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+              break
+            fi
+            if ! kill -0 "$OLLAMA_PID" 2>/dev/null; then
+              echo "ollama server exited early" >&2
+              cat ollama-server.log >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
+          ollama pull "$AI_MODEL"
+          python -X utf8 bot.py 2>&1 | tee bot-run.log
+
+      - name: Upload cloud logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-bot-logs-${{ github.run_number }}
+          path: |
+            bot-run.log
+            ollama-server.log
+          if-no-files-found: ignore
+          retention-days: 3

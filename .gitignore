@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+data/
+bot.log
+bot.out.log
+bot.log.old
+bot.err.log
+ollama-*.log

@@ -1,0 +1,118 @@
+name: build-apk
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK" ]; then
+            echo "Android SDK not found at $SDK" >&2
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          ls "$SDK"
+          SDKMGR=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n 1 || true)
+          if [ -n "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          fi
+          echo "sdkmanager=$SDKMGR"
+          java -version
+
+      - name: Resolve Gradle project
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          SETTINGS=$(find . -maxdepth 4 -not -path '*/build/*' -not -path '*/.gradle/*' -not -path '*/node_modules/*' -not -path '*/.git/*' \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)
+          if [ -z "$SETTINGS" ]; then
+            SETTINGS=$(find . -maxdepth 4 -not -path '*/build/*' -not -path '*/.gradle/*' -not -path '*/node_modules/*' -not -path '*/.git/*' \( -name build.gradle -o -name build.gradle.kts \) -print -quit)
+          fi
+          if [ -z "$SETTINGS" ]; then
+            echo "no settings.gradle(.kts) or build.gradle(.kts) found" >&2
+            exit 1
+          fi
+          DIR=$(dirname "$SETTINGS")
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "settings=$SETTINGS" >> "$GITHUB_OUTPUT"
+          echo "Gradle project: $SETTINGS"
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="${{ steps.resolve.outputs.dir }}"
+          cd "$DIR"
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          printf 'sdk.dir=%s\n' "$SDK" > local.properties
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            GRADLE="./gradlew"
+          else
+            GRADLE_DIR="$RUNNER_TEMP/gradle-8.7"
+            if [ ! -x "$GRADLE_DIR/bin/gradle" ]; then
+              curl -fsSL -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-8.7-bin.zip
+              unzip -q -o "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+            fi
+            GRADLE="$GRADLE_DIR/bin/gradle"
+          fi
+          echo "Using $GRADLE in $DIR"
+          "$GRADLE" --no-daemon --stacktrace assembleDebug 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Collect APK
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="${{ steps.resolve.outputs.dir }}"
+          APK=$(find "$DIR" -type f -path '*/build/outputs/apk/*' -name '*.apk' ! -path '*androidTest*' ! -name '*androidTest*' -printf '%s\t%p\n' | sort -rn | head -n 1 | cut -f2-)
+          if [ -z "$APK" ]; then
+            echo "no .apk produced; outputs tree:" >&2
+            find "$DIR" -type d -path '*/build/outputs*' | head -n 20 >&2 || true
+            exit 1
+          fi
+          NAME=$(basename "$APK")
+          DEST="$RUNNER_TEMP/$NAME"
+          cp "$APK" "$DEST"
+          ls -lh "$DEST"
+          echo "apk=$DEST" >> "$GITHUB_OUTPUT"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.run_number }}
+          path: ${{ steps.package.outputs.apk }}
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+          retention-days: 3
