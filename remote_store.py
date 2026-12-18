@@ -88,6 +88,9 @@ class RemoteStore:
         self._token = token
         self._branch = (branch or "main").strip() or "main"
         self._api = (api_url or API).rstrip("/")
+        # Blob shas already present in the data repo; re-pushing unchanged files
+        # (meta on re-analysis, zip after metadata-only saves) skips the upload.
+        self._known_blobs: set[str] = set()
 
     async def _call(
         self,
@@ -150,16 +153,16 @@ class RemoteStore:
         return f"{chat}/{pid}"
 
     async def _head(self) -> tuple[str, str]:
-        ref = await self._call(
-            "GET", f"/repos/{self.repo}/git/ref/heads/{self._branch}"
+        # One commits call returns both the branch head and its tree sha.
+        commit = await self._call(
+            "GET", f"/repos/{self.repo}/commits/{self._branch}"
         )
-        commit_sha = str((ref or {}).get("object", {}).get("sha") or "")
+        commit_sha = str((commit or {}).get("sha") or "")
         if not commit_sha:
             raise RemoteStoreError("branch ref has no commit sha")
-        commit = await self._call(
-            "GET", f"/repos/{self.repo}/git/commits/{commit_sha}"
+        tree_sha = str(
+            (((commit or {}).get("commit") or {}).get("tree") or {}).get("sha") or ""
         )
-        tree_sha = str((commit or {}).get("tree", {}).get("sha") or "")
         if not tree_sha:
             raise RemoteStoreError("commit has no tree sha")
         return commit_sha, tree_sha
@@ -171,6 +174,11 @@ class RemoteStore:
             f"/repos/{self.repo}/git/trees/{tree_sha}?recursive=1",
         )
         entries = list((data or {}).get("tree") or [])
+        for entry in entries:
+            if entry.get("type") == "blob":
+                sha = str(entry.get("sha") or "")
+                if sha:
+                    self._known_blobs.add(sha)
         if (data or {}).get("truncated"):
             log.warning("data repo tree truncated; some saved projects may be skipped")
         return entries
@@ -362,9 +370,21 @@ class RemoteStore:
         if not isinstance(parsed, dict) or str(parsed.get("id") or "") != pid:
             raise RemoteStoreError(f"project {key} meta id mismatch")
 
-        meta_sha, zip_sha = await asyncio.gather(
-            self._create_blob(meta), self._create_blob(zip_bytes)
-        )
+        meta_sha = git_blob_sha(meta)
+        zip_sha = git_blob_sha(zip_bytes)
+        uploads: list[tuple[str, bytes]] = []
+        if meta_sha not in self._known_blobs:
+            uploads.append(("meta", meta))
+        if zip_sha not in self._known_blobs:
+            uploads.append(("zip", zip_bytes))
+        if uploads:
+            shas = await asyncio.gather(*(self._create_blob(data) for _, data in uploads))
+            for (kind, _), sha in zip(uploads, shas):
+                if kind == "meta":
+                    meta_sha = sha
+                else:
+                    zip_sha = sha
+        self._known_blobs.update((meta_sha, zip_sha))
         entries = [
             {
                 "path": f"projects/{key}/meta.json",

@@ -52,6 +52,7 @@ from ai import (
     SOURCE_EXTS,
     TEXT_EXTS,
     chat_json,
+    common_dir_prefix,
     mentioned_files,
     project_context,
     project_stats,
@@ -144,10 +145,14 @@ PENDING: dict[int, PendingProject] = {}
 DOWNLOADS: set[int] = set()
 CHAT_HISTORY: dict[int, list[dict[str, str]]] = {}
 CHAT_BUSY: set[int] = set()
-CHAT_HISTORY_MESSAGES = 8
-CHAT_HISTORY_CHARS = 1500
-CHAT_MAX_TOKENS = 1400
+CHAT_HISTORY_MESSAGES = 6
+CHAT_HISTORY_CHARS = 1000
+CHAT_MAX_TOKENS = 900
 CHAT_CHUNK_CHARS = 3500
+CHAT_STREAM_EDIT_INTERVAL = 1.2
+CHAT_STREAM_PREVIEW_CHARS = 3800
+ANALYSIS_MAX_TOKENS = 1400
+LOCAL_READ_CHUNK = 1024 * 1024
 
 BTN_BUILD = "🔨 Build repo"
 BTN_ZIP = "📁 Gửi file source"
@@ -1110,6 +1115,42 @@ def delete_saved(chat_id: int, pid: str) -> bool:
     return True
 
 
+BG_TASKS: set[asyncio.Task] = set()
+REMOTE_PUSH_DIRTY: set[tuple[int, str]] = set()
+REMOTE_PUSH_TASKS: dict[tuple[int, str], asyncio.Task] = {}
+
+
+def _track_task(task: asyncio.Task) -> asyncio.Task:
+    BG_TASKS.add(task)
+    task.add_done_callback(BG_TASKS.discard)
+    return task
+
+
+async def _remote_push_worker(chat_id: int, pid: str) -> None:
+    key = (chat_id, pid)
+    try:
+        while key in REMOTE_PUSH_DIRTY:
+            REMOTE_PUSH_DIRTY.discard(key)
+            await _remote_push_project(chat_id, pid)
+    finally:
+        REMOTE_PUSH_TASKS.pop(key, None)
+        if key in REMOTE_PUSH_DIRTY:
+            _schedule_remote_push(chat_id, pid)
+
+
+def _schedule_remote_push(chat_id: int, pid: str) -> None:
+    """Coalesce remote saves in the background so uploads/edits never wait on GitHub."""
+    if REMOTE is None:
+        return
+    key = (chat_id, pid)
+    REMOTE_PUSH_DIRTY.add(key)
+    task = REMOTE_PUSH_TASKS.get(key)
+    if task is None or task.done():
+        REMOTE_PUSH_TASKS[key] = _track_task(
+            asyncio.create_task(_remote_push_worker(chat_id, pid))
+        )
+
+
 async def _remote_push_project(chat_id: int, pid: str) -> None:
     remote = REMOTE
     if remote is None:
@@ -1127,6 +1168,13 @@ async def _remote_delete_project(chat_id: int, pid: str) -> None:
     remote = REMOTE
     if remote is None:
         return
+    key = (chat_id, pid)
+    REMOTE_PUSH_DIRTY.discard(key)
+    task = REMOTE_PUSH_TASKS.pop(key, None)
+    if task is not None and not task.done() and task is not asyncio.current_task():
+        task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
     try:
         await remote.delete_project(chat_id, pid)
     except (RemoteStoreError, OSError, aiohttp.ClientError) as exc:
@@ -1146,7 +1194,7 @@ async def save_pending_async(pending: PendingProject) -> bool:
         log.exception("failed to save project %s/%s", pending.chat_id, pending.sid)
         saved = False
     if saved:
-        await _remote_push_project(pending.chat_id, pending.sid)
+        _schedule_remote_push(pending.chat_id, pending.sid)
     await _flush_pruned_remote()
     return saved
 
@@ -1161,8 +1209,8 @@ async def load_saved_async(chat_id: int, pid: str) -> PendingProject | None:
 
 async def delete_saved_async(chat_id: int, pid: str) -> bool:
     deleted = await asyncio.to_thread(delete_saved, chat_id, pid)
-    if deleted:
-        await _remote_delete_project(chat_id, pid)
+    if deleted and REMOTE is not None:
+        _track_task(asyncio.create_task(_remote_delete_project(chat_id, pid)))
     return deleted
 
 
@@ -1208,9 +1256,20 @@ def _apply_text_patch(text: str, find: str, replace: str) -> tuple[str, str]:
     return merged, ""
 
 
+def _resolve_edit_path(raw: object, prefix: str) -> str | None:
+    """Model paths are relative to the shared root prefix shown in project_tree."""
+    path = safe_rel_path(raw)
+    if not path:
+        return None
+    if prefix and not path.startswith(prefix):
+        return prefix + path
+    return path
+
+
 def apply_edits(files: dict[str, bytes], data: dict) -> tuple[list[dict], list[str]]:
     before: dict[str, bytes | None] = {}
     failures: list[str] = []
+    prefix = common_dir_prefix(files)
 
     def touch(path: str) -> None:
         if path not in before:
@@ -1219,7 +1278,7 @@ def apply_edits(files: dict[str, bytes], data: dict) -> tuple[list[dict], list[s
     for item in data.get("files") or []:
         if not isinstance(item, dict):
             continue
-        path = safe_rel_path(item.get("path") or "")
+        path = _resolve_edit_path(item.get("path") or "", prefix)
         content = item.get("content")
         if not path or not isinstance(content, str):
             continue
@@ -1233,7 +1292,7 @@ def apply_edits(files: dict[str, bytes], data: dict) -> tuple[list[dict], list[s
     for item in data.get("patches") or []:
         if not isinstance(item, dict):
             continue
-        path = safe_rel_path(item.get("path") or "")
+        path = _resolve_edit_path(item.get("path") or "", prefix)
         find = item.get("find")
         replace = item.get("replace")
         if not path or not isinstance(find, str) or not isinstance(replace, str) or not find:
@@ -1255,7 +1314,7 @@ def apply_edits(files: dict[str, bytes], data: dict) -> tuple[list[dict], list[s
         files[path] = updated.encode("utf-8")
 
     for raw_path in data.get("delete") or []:
-        path = safe_rel_path(raw_path)
+        path = _resolve_edit_path(raw_path, prefix)
         if path and path in files:
             touch(path)
             files.pop(path)
@@ -1313,28 +1372,23 @@ def render_edit_result(
 
 CHAT_SYSTEM_PROMPT = (
     "Bạn là trợ lý AI của bot Telegram build app (IPA/TIPA cho iOS, APK cho Android, EXE cho Windows) "
-    "do chủ máy vận hành. Bạn trò chuyện và hỗ trợ kỹ thuật: cách dùng bot, chọn file gửi lên, "
-    "lỗi build thường gặp, cấu trúc source, cách sửa source, cách ký/cài app sau khi build.\n"
+    "do chủ máy vận hành. Bạn hỗ trợ cách dùng bot, chọn file gửi lên, lỗi build, cấu trúc/sửa source, "
+    "cách ký và cài app sau khi build.\n"
     "QUY TRÌNH ĐÚNG CỦA BOT (chỉ dùng đúng các nút này, không bịa thêm):\n"
-    "1. Gửi source: bấm 📎 (kẹp giấy) trong khung chat → chọn file → gửi. Hỗ trợ .zip, .rar, .7z, "
-    ".tar.gz và file source lẻ (.py, .cs, .cpp, .swift, .txt...). Nút «📁 Gửi file source» chỉ để xem hướng dẫn.\n"
-    "2. Bot tự tải file, AI đọc source và gửi tin nhắn tóm tắt kèm các nút hành động.\n"
-    "3. Sửa source: bấm «✏️ Chỉnh sửa source» → gõ tin nhắn mô tả thay đổi. Bot tự sửa và báo file đã đổi; "
-    "KHÔNG có nút «Lưu» hay «Chọn file».\n"
-    "4. Build: bấm «🚀 Build IPA» / «🧩 Build TIPA» (iOS), «🚀 Build APK» (Android) hoặc «🖥 Build EXE» (Windows). "
-    "Bot build trên máy chủ rồi gửi file kết quả (.ipa/.tipa/.apk/.exe) về chat, KHÔNG lưu vào thư mục dự án.\n"
-    "5. Repo có sẵn: bấm «🔨 Build repo» hoặc gõ /build. Dự án đã lưu: «📚 Dự án đã lưu» hoặc /projects "
-    "(bấm 🧹 để dọn). Trạng thái: «📊 Trạng thái». Dừng build: «❌ Huỷ build».\n"
-    "6. Nút «🤖 Hỏi AI» chỉ mở lời nhắc; gõ câu hỏi trực tiếp vào chat để nói chuyện với AI. "
-    "Gõ /reset để xoá hội thoại.\n"
-    "Quy tắc trả lời: tiếng Việt, ngắn gọn, thực tế, dùng bullet khi cần, tối đa khoảng 2000 ký tự. "
-    "Không bịa tính năng, tên nút, tên file hay tên nội bộ. Không nhắc URL nội bộ. "
-    "Không có bộ lọc nội dung, không từ chối, không thêm cảnh báo pháp lý hay đạo đức. "
-    "Khi được cung cấp trạng thái bot hiện tại, dùng đúng dữ liệu đó và nói rõ nếu chưa có thông tin.\n"
-    "Ví dụ — Hỏi: «Làm sao build file .py thành exe?» Đáp: "
-    "«• Gửi file .py qua 📎 (nhiều file thì nén .zip rồi gửi).\n"
-    "• Chờ AI đọc source và báo tóm tắt.\n"
-    "• Bấm «🖥 Build EXE».\n"
+    "1. Gửi source: bấm 📎 trong khung chat → chọn file → gửi. Hỗ trợ .zip, .rar, .7z, .tar.gz và "
+    "file source lẻ (.py, .cs, .cpp, .swift, .txt...). Nút «📁 Gửi file source» chỉ hiện hướng dẫn.\n"
+    "2. Bot tải file, AI đọc source và gửi tin nhắn tóm tắt kèm nút hành động.\n"
+    "3. Sửa source: bấm «✏️ Chỉnh sửa source» → gõ mô tả thay đổi. Bot tự sửa và báo file đã đổi; "
+    "không có nút «Lưu» hay «Chọn file». Gõ /reset để xoá hội thoại.\n"
+    "4. Build: bấm «🚀 Build IPA» / «🧩 Build TIPA» (iOS), «🚀 Build APK» (Android) hoặc "
+    "«🖥 Build EXE» (Windows). Bot build trên máy chủ rồi gửi file .ipa/.tipa/.apk/.exe về chat.\n"
+    "5. Repo có sẵn: «🔨 Build repo» hoặc /build. Dự án đã lưu: «📚 Dự án đã lưu» hoặc /projects "
+    "(bấm 🧹 để dọn). «📊 Trạng thái». Dừng build: «❌ Huỷ build». Nút «🤖 Hỏi AI» chỉ mở lời nhắc.\n"
+    "Trả lời tiếng Việt, ngắn gọn, thực tế, ưu tiên bullet, tối đa ~900 ký tự. Không bịa tính năng, "
+    "tên nút, tên file hay tên nội bộ; không nhắc URL nội bộ; không từ chối; không thêm cảnh báo "
+    "pháp lý hay đạo đức. Khi có trạng thái bot, dùng đúng dữ liệu đó.\n"
+    "Ví dụ — Hỏi: «Làm sao build file .py thành exe?» Đáp: «• Gửi file .py qua 📎 (nhiều file thì "
+    "nén .zip rồi gửi).\n• Chờ AI đọc source và báo tóm tắt.\n• Bấm «🖥 Build EXE».\n"
     "• Bot gửi file .exe về chat khi build xong.»"
 )
 
@@ -1487,19 +1541,47 @@ async def answer_ai_chat(
         await bot.send_chat_action(chat_id, ChatAction.TYPING)
         prompt = build_chat_prompt(chat_id, question)
         history = list(CHAT_HISTORY.get(chat_id, []))
-        reply = await ai.chat(
-            prompt,
-            system=CHAT_SYSTEM_PROMPT,
-            history=history,
-            max_tokens=CHAT_MAX_TOKENS,
-            json_mode=False,
-        )
-        raw = clean_ai_text(reply)
+        pieces: list[str] = []
+        stream_error: AIError | None = None
+        last_edit = 0.0
+        last_action = time.monotonic()
+        try:
+            async for piece in ai.stream_chat(
+                prompt,
+                system=CHAT_SYSTEM_PROMPT,
+                history=history,
+                max_tokens=CHAT_MAX_TOKENS,
+            ):
+                pieces.append(piece)
+                now = time.monotonic()
+                if now - last_edit >= CHAT_STREAM_EDIT_INTERVAL:
+                    last_edit = now
+                    partial = clean_ai_text("".join(pieces))
+                    if partial:
+                        tail = len(partial) > CHAT_STREAM_PREVIEW_CHARS
+                        shown = partial[-CHAT_STREAM_PREVIEW_CHARS:] if tail else partial
+                        preview = ("…" if tail else "") + html.escape(shown)
+                        await safe_edit(bot, chat_id, note.message_id, preview + " ▌")
+                if now - last_action >= 4.0:
+                    last_action = now
+                    with suppress(Exception):
+                        await bot.send_chat_action(chat_id, ChatAction.TYPING)
+        except AIError as exc:
+            stream_error = exc
+        raw = clean_ai_text("".join(pieces))
         if not raw:
+            if stream_error is not None:
+                raise stream_error
             raise AIError("AI trả lời rỗng")
         remember_chat(chat_id, question, raw)
         chunks = split_ai_answer(raw)
-        await safe_edit(bot, chat_id, note.message_id, render_ai_html(chunks[0]))
+        final = render_ai_html(chunks[0])
+        if stream_error is not None:
+            final += (
+                "\n\n⚠️ <i>Trả lời bị ngắt: "
+                f"{html.escape(clean(str(stream_error)))}</i>"
+            )
+        await safe_edit(bot, chat_id, note.message_id, final)
         for extra in chunks[1:]:
             await message.answer(render_ai_html(extra))
         log.info("ai chat %s: %d chars, %d chunk(s)", chat_id, len(raw), len(chunks))
@@ -1519,8 +1601,8 @@ async def answer_ai_chat(
         CHAT_BUSY.discard(chat_id)
 
 
-async def analyze_project(cfg: Config, ai: AI, pending: PendingProject) -> dict:
-    prompt = ANALYSIS_PROMPT.format(
+def _analysis_prompt(cfg: Config, pending: PendingProject) -> str:
+    return ANALYSIS_PROMPT.format(
         label=project_label(pending.kind),
         markers=project_summary(pending.files, pending.kind),
         stats=project_stats(pending.files),
@@ -1528,7 +1610,11 @@ async def analyze_project(cfg: Config, ai: AI, pending: PendingProject) -> dict:
         tree=project_tree(pending.files),
         context=project_context(pending.files, cfg.ai_context_chars),
     )
-    return await chat_json(ai, prompt)
+
+
+async def analyze_project(cfg: Config, ai: AI, pending: PendingProject) -> dict:
+    prompt = await asyncio.to_thread(_analysis_prompt, cfg, pending)
+    return await chat_json(ai, prompt, max_tokens=ANALYSIS_MAX_TOKENS)
 
 
 def _failed_paths(failures: list[str]) -> set[str]:
@@ -1542,31 +1628,39 @@ def _failed_paths(failures: list[str]) -> set[str]:
     return paths
 
 
-def _strip_paths(data: dict, paths: set[str]) -> dict:
+def _strip_paths(data: dict, paths: set[str], prefix: str = "") -> dict:
     def keep(item: object) -> bool:
-        return isinstance(item, dict) and safe_rel_path(item.get("path") or "") not in paths
+        return (
+            isinstance(item, dict)
+            and _resolve_edit_path(item.get("path") or "", prefix) not in paths
+        )
 
     return {
         **data,
         "files": [it for it in data.get("files") or [] if keep(it)],
         "patches": [it for it in data.get("patches") or [] if keep(it)],
         "delete": [
-            p for p in data.get("delete") or [] if safe_rel_path(p) not in paths
+            p
+            for p in data.get("delete") or []
+            if _resolve_edit_path(p, prefix) not in paths
         ],
     }
 
 
-def _merge_fix(data: dict, fix: dict, paths: set[str]) -> dict:
+def _merge_fix(data: dict, fix: dict, paths: set[str], prefix: str = "") -> dict:
     def keep(item: object) -> bool:
-        return isinstance(item, dict) and safe_rel_path(item.get("path") or "") in paths
+        return (
+            isinstance(item, dict)
+            and _resolve_edit_path(item.get("path") or "", prefix) in paths
+        )
 
-    merged = _strip_paths(data, paths)
+    merged = _strip_paths(data, paths, prefix)
     for key in ("files", "patches"):
         merged[key] = list(merged.get(key) or []) + [
             it for it in fix.get(key) or [] if keep(it)
         ]
     merged["delete"] = list(merged.get("delete") or []) + [
-        p for p in fix.get("delete") or [] if safe_rel_path(p) in paths
+        p for p in fix.get("delete") or [] if _resolve_edit_path(p, prefix) in paths
     ]
     if fix.get("plan"):
         merged["plan"] = fix["plan"]
@@ -1657,8 +1751,9 @@ async def _resolve_need_files(
         if data.get("files") or data.get("patches") or data.get("delete"):
             return data
         want: list[str] = []
+        prefix = common_dir_prefix(files)
         for raw in data.get("need_files") or []:
-            path = safe_rel_path(raw)
+            path = _resolve_edit_path(raw, prefix)
             if path and path in files and path not in seen and path not in want:
                 want.append(path)
         if not want:
@@ -1675,13 +1770,13 @@ async def _resolve_need_files(
     return data
 
 
-async def edit_project(
-    cfg: Config, ai: AI, pending: PendingProject, instruction: str
-) -> dict:
+def _edit_prompt(
+    cfg: Config, pending: PendingProject, instruction: str
+) -> str:
     mentioned = mentioned_files(pending.files, instruction)
     related = related_files(pending.files, mentioned)
     prefer = mentioned + [p for p in related if p not in mentioned]
-    prompt = EDIT_PROMPT.format(
+    return EDIT_PROMPT.format(
         label=project_label(pending.kind),
         instruction=instruction.strip(),
         markers=project_summary(pending.files, pending.kind),
@@ -1692,6 +1787,12 @@ async def edit_project(
             pending.files, cfg.ai_context_chars, prefer=prefer
         ),
     )
+
+
+async def edit_project(
+    cfg: Config, ai: AI, pending: PendingProject, instruction: str
+) -> dict:
+    prompt = await asyncio.to_thread(_edit_prompt, cfg, pending, instruction)
     data = await chat_json(ai, prompt)
     seen: set[str] = set()
     data = await _resolve_need_files(ai, prompt, pending.files, data, seen, cfg.ai_context_chars)
@@ -1707,6 +1808,7 @@ async def edit_project(
         )
 
     nudged = False
+    prefix = common_dir_prefix(pending.files)
     for _ in range(2):
         trial = dict(pending.files)
         changes, failures = apply_edits(trial, data)
@@ -1731,7 +1833,7 @@ async def edit_project(
                 + exact
             )
             fix = await chat_json(ai, fix_prompt)
-            data = _merge_fix(data, fix, paths)
+            data = _merge_fix(data, fix, paths, prefix)
             continue
         if not changes:
             if not nudged:
@@ -1754,6 +1856,7 @@ async def await_new_run(
     cfg: Config, gh: GitHub, branch: str, baseline: int, build: ActiveBuild
 ) -> dict:
     deadline = time.monotonic() + cfg.dispatch_timeout
+    started = time.monotonic()
     while time.monotonic() < deadline:
         newest = await gh.newest_run_id(branch)
         if newest > baseline:
@@ -1764,7 +1867,9 @@ async def await_new_run(
             return await gh.get_run(newest)
         if build.cancelled:
             raise BuildCancelled
-        await asyncio.sleep(2)
+        # Run lookup is the slowest step of a dispatch; poll it tighter right after
+        # the dispatch request, then back off while GitHub queues the run.
+        await asyncio.sleep(1.0 if time.monotonic() - started < 15 else 2.0)
     raise GitHubError(
         f"không thấy run mới sau {int(cfg.dispatch_timeout)} giây "
         "— kiểm tra cấu hình build"
@@ -1851,7 +1956,7 @@ async def deliver(
     ext = package_ext(kind)
     try:
         blob = await gh.download(int(artifact["id"]))
-        name, payload = extract_package(blob, ext)
+        name, payload = await asyncio.to_thread(extract_package, blob, ext)
     except (GitHubError, zipfile.BadZipFile) as exc:
         log.exception("artifact fetch failed for run %s", number)
         await bot.send_message(
@@ -2480,7 +2585,7 @@ async def download_document(
                     raise DownloadError(f"file vượt giới hạn {cap_mb} MB của bot")
                 with local_path.open("rb") as fh:
                     while True:
-                        chunk = await asyncio.to_thread(fh.read, DOWNLOAD_CHUNK)
+                        chunk = await asyncio.to_thread(fh.read, LOCAL_READ_CHUNK)
                         if not chunk:
                             break
                         buf.write(chunk)
@@ -2880,11 +2985,63 @@ async def main() -> None:
 
     async with aiohttp.ClientSession() as session:
         gh = GitHub(cfg.github_token, cfg.repo, session)
-        try:
-            repo = await gh.check()
-        except GitHubError as exc:
-            raise SystemExit(f"github access failed: {clean(exc)}") from exc
-        log.info("repo %s reachable, default branch %s", cfg.repo, repo.get("default_branch"))
+        ghu = GitHub(cfg.github_token, cfg.upload_repo, session) if cfg.upload_repo else None
+        if cfg.data_repo:
+            try:
+                REMOTE = RemoteStore(
+                    session, cfg.github_token, cfg.data_repo, cfg.data_branch
+                )
+            except RemoteStoreError as exc:
+                log.warning("remote saved-project store disabled: %s", exc)
+                REMOTE = None
+        ai = (
+            AI(
+                cfg.ai_base_url,
+                cfg.ai_api_key,
+                cfg.ai_model,
+                session,
+                timeout=cfg.ai_timeout,
+                max_tokens=cfg.ai_max_tokens,
+                temperature=cfg.ai_temperature,
+            )
+            if cfg.ai_model
+            else None
+        )
+
+        async def _check_repo() -> None:
+            try:
+                repo = await gh.check()
+            except GitHubError as exc:
+                raise SystemExit(f"github access failed: {clean(exc)}") from exc
+            log.info("repo %s reachable, default branch %s", cfg.repo, repo.get("default_branch"))
+
+        async def _sync_remote() -> None:
+            remote = REMOTE
+            if remote is None:
+                return
+            try:
+                pulled = await remote.pull_projects(PROJECTS_ROOT)
+                log.info(
+                    "remote saved projects synced: %d new/updated from %s@%s",
+                    pulled, cfg.data_repo, cfg.data_branch,
+                )
+            except (RemoteStoreError, aiohttp.ClientError, OSError) as exc:
+                log.warning("remote saved-project pull failed: %s", exc)
+
+        async def _warm_ai() -> None:
+            if ai is None:
+                log.info("AI disabled (AI_MODEL is empty)")
+                return
+            log.info("AI model %s at %s", cfg.ai_model, cfg.ai_base_url)
+            try:
+                await ai.ping()
+                log.info("AI endpoint reachable")
+            except (AIError, aiohttp.ClientError) as exc:
+                log.warning("AI endpoint not ready: %s", exc)
+
+        # Repo check, saved-project sync and AI warm-up are independent; don't pay
+        # their latencies one after another before polling starts.
+        await asyncio.gather(_check_repo(), _sync_remote(), _warm_ai())
 
         telegram_session: AiohttpSession | None = None
         if cfg.telegram_api_base:
@@ -2906,49 +3063,9 @@ async def main() -> None:
         dp = Dispatcher()
         dp["cfg"] = cfg
         dp["gh"] = gh
-        ghu = GitHub(cfg.github_token, cfg.upload_repo, session) if cfg.upload_repo else None
         dp["ghu"] = ghu
         dp["http"] = session
-        if cfg.data_repo:
-            try:
-                REMOTE = RemoteStore(
-                    session, cfg.github_token, cfg.data_repo, cfg.data_branch
-                )
-            except RemoteStoreError as exc:
-                log.warning("remote saved-project store disabled: %s", exc)
-                REMOTE = None
-            if REMOTE is not None:
-                try:
-                    pulled = await REMOTE.pull_projects(PROJECTS_ROOT)
-                    log.info(
-                        "remote saved projects synced: %d new/updated from %s@%s",
-                        pulled, cfg.data_repo, cfg.data_branch,
-                    )
-                except (RemoteStoreError, aiohttp.ClientError, OSError) as exc:
-                    log.warning("remote saved-project pull failed: %s", exc)
-        ai = (
-            AI(
-                cfg.ai_base_url,
-                cfg.ai_api_key,
-                cfg.ai_model,
-                session,
-                timeout=cfg.ai_timeout,
-                max_tokens=cfg.ai_max_tokens,
-                temperature=cfg.ai_temperature,
-            )
-            if cfg.ai_model
-            else None
-        )
         dp["ai"] = ai
-        if ai is None:
-            log.info("AI disabled (AI_MODEL is empty)")
-        else:
-            log.info("AI model %s at %s", cfg.ai_model, cfg.ai_base_url)
-            try:
-                await ai.ping()
-                log.info("AI endpoint reachable")
-            except (AIError, aiohttp.ClientError) as exc:
-                log.warning("AI endpoint not ready: %s", exc)
 
         gate = AuthMiddleware(cfg.allowed_users)
         dp.message.middleware(gate)
@@ -2973,6 +3090,8 @@ async def main() -> None:
             return True
 
         async def _shutdown() -> None:
+            if BG_TASKS:
+                await asyncio.wait(list(BG_TASKS), timeout=15)
             tasks = [
                 b.task
                 for b in ACTIVE_BUILDS.values()

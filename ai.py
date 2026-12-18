@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from collections import Counter
-from typing import Any
+from typing import Any, AsyncIterator
 
 import aiohttp
 
@@ -125,7 +125,8 @@ class AI:
             payload["response_format"] = {"type": "json_object"}
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         last = "AI không trả lời"
-        for attempt in range(3):
+        attempt = 0
+        while attempt < 3:
             try:
                 async with self._session.post(
                     self.endpoint, json=payload, headers=self._headers(), timeout=timeout
@@ -133,8 +134,9 @@ class AI:
                     body = await resp.text()
                     if resp.status in (429, 500, 502, 503, 504):
                         last = f"AI HTTP {resp.status}: {body[:200]}"
-                        if attempt < 2:
-                            await asyncio.sleep(2 * (attempt + 1))
+                        attempt += 1
+                        if attempt < 3:
+                            await asyncio.sleep(2 * attempt)
                             continue
                         raise AIError(last)
                     if resp.status in (400, 422) and use_json and (
@@ -143,6 +145,7 @@ class AI:
                         # Endpoint does not support JSON mode; drop it and ask again.
                         log.warning("AI endpoint rejected response_format; retrying without JSON mode")
                         self._json_mode = False
+                        use_json = False
                         payload.pop("response_format", None)
                         continue
                     if resp.status != 200:
@@ -158,6 +161,119 @@ class AI:
                 return content
             except asyncio.TimeoutError as exc:
                 raise AIError(f"AI quá thời gian {int(self.timeout)} giây") from exc
+            except aiohttp.ClientError as exc:
+                last = f"AI lỗi kết nối: {exc}"
+                attempt += 1
+                if attempt < 3:
+                    await asyncio.sleep(2 * attempt)
+                    continue
+                raise AIError(last) from exc
+        raise AIError(last)
+
+    async def stream_chat(
+        self,
+        user: str,
+        *,
+        system: str = SYSTEM_PROMPT,
+        max_tokens: int | None = None,
+        history: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[str]:
+        """Yield answer text as the model generates it (Ollama SSE or JSON fallback)."""
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                *[
+                    {"role": item["role"], "content": item["content"]}
+                    for item in (history or [])
+                    if isinstance(item, dict)
+                    and item.get("role") in ("user", "assistant")
+                    and isinstance(item.get("content"), str)
+                    and item["content"].strip()
+                ],
+                {"role": "user", "content": user},
+            ],
+            "temperature": self.temperature,
+            "max_tokens": max_tokens or self.max_tokens,
+            "stream": True,
+        }
+        timeout = aiohttp.ClientTimeout(total=self.timeout)
+        last = "AI không trả lời"
+        attempt = 0
+        while attempt < 3:
+            emitted = False
+            try:
+                async with self._session.post(
+                    self.endpoint, json=payload, headers=self._headers(), timeout=timeout
+                ) as resp:
+                    if resp.status in (429, 500, 502, 503, 504):
+                        body = await resp.text()
+                        last = f"AI HTTP {resp.status}: {body[:200]}"
+                        attempt += 1
+                        if attempt < 3:
+                            await asyncio.sleep(2 * attempt)
+                            continue
+                        raise AIError(last)
+                    if resp.status != 200:
+                        body = await resp.text()
+                        raise AIError(f"AI HTTP {resp.status}: {body[:300]}")
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if "text/event-stream" not in ctype:
+                        body = await resp.text()
+                        try:
+                            data = json.loads(body)
+                            content = data["choices"][0]["message"]["content"]
+                        except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+                            raise AIError(f"AI trả dữ liệu lạ: {body[:200]}") from exc
+                        if isinstance(content, str) and content.strip():
+                            yield content
+                            return
+                        raise AIError("AI trả nội dung rỗng")
+                    done = False
+                    while True:
+                        raw = await resp.content.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8", "replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        chunk = line[5:].strip()
+                        if chunk == "[DONE]":
+                            done = True
+                            break
+                        try:
+                            obj = json.loads(chunk)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = obj.get("choices") or []
+                        if not choices:
+                            continue
+                        choice = choices[0] or {}
+                        piece = (choice.get("delta") or {}).get("content")
+                        if not piece:
+                            piece = (choice.get("message") or {}).get("content")
+                        if choice.get("finish_reason"):
+                            done = True
+                        if isinstance(piece, str) and piece:
+                            emitted = True
+                            yield piece
+                    if emitted:
+                        log.info("AI stream reply complete (done=%s)", done)
+                        return
+                    raise AIError("AI trả nội dung rỗng")
+            except asyncio.TimeoutError as exc:
+                if emitted:
+                    raise AIError("AI quá thời gian giữa chừng") from exc
+                raise AIError(f"AI quá thời gian {int(self.timeout)} giây") from exc
+            except aiohttp.ClientError as exc:
+                if emitted:
+                    raise AIError(f"AI bị ngắt giữa chừng: {exc}") from exc
+                last = f"AI lỗi kết nối: {exc}"
+                attempt += 1
+                if attempt < 3:
+                    await asyncio.sleep(2 * attempt)
+                    continue
+                raise AIError(last) from exc
         raise AIError(last)
 
 
@@ -228,11 +344,16 @@ JSON_RETRY_NOTE = (
 )
 
 
-async def chat_json(client: Any, prompt: str, *, retries: int = 2) -> dict[str, Any]:
+async def chat_json(
+    client: Any, prompt: str, *, retries: int = 2, max_tokens: int | None = None
+) -> dict[str, Any]:
     """Call chat() and parse one JSON object, retrying only on parse failure."""
     last: AIError | None = None
+    extra = {"max_tokens": max_tokens} if max_tokens else {}
     for attempt in range(retries + 1):
-        text = await client.chat(prompt if attempt == 0 else prompt + JSON_RETRY_NOTE)
+        text = await client.chat(
+            prompt if attempt == 0 else prompt + JSON_RETRY_NOTE, **extra
+        )
         try:
             return parse_json(text)
         except AIError as exc:
@@ -244,11 +365,50 @@ async def chat_json(client: Any, prompt: str, *, retries: int = 2) -> dict[str, 
     raise last or AIError("AI không trả JSON")
 
 
+def common_dir_prefix(files: dict[str, bytes] | list[str]) -> str:
+    """Shared leading directory (with trailing slash) across every path."""
+    paths = list(files)
+    if not paths:
+        return ""
+    common = paths[0].split("/")[:-1]
+    for path in paths[1:]:
+        parts = path.split("/")[:-1]
+        limit = min(len(common), len(parts))
+        i = 0
+        while i < limit and common[i] == parts[i]:
+            i += 1
+        common = common[:i]
+        if not common:
+            return ""
+    return "/".join(common) + "/" if common else ""
+
+
 def project_tree(files: dict[str, bytes], limit: int = 300) -> str:
-    paths = sorted(files)
-    lines = [f"{p} ({len(files[p])} B)" for p in paths[:limit]]
-    if len(paths) > limit:
-        lines.append(f"... và {len(paths) - limit} file nữa")
+    """Compact file map for prompts: shared prefix once, binaries grouped by dir.
+
+    Paths are listed relative to the shared root prefix; bot.apply_edits
+    re-attaches that prefix when the model returns a relative path.
+    """
+    prefix = common_dir_prefix(files)
+    text_lines: list[str] = []
+    binary_dirs: Counter[str] = Counter()
+    for path in sorted(files):
+        rel = path[len(prefix):] if prefix else path
+        if _is_text(path, files[path]):
+            text_lines.append(rel)
+        else:
+            folder = rel.rsplit("/", 1)[0] + "/" if "/" in rel else "."
+            binary_dirs[folder] += 1
+    lines: list[str] = []
+    if prefix:
+        lines.append(f"Tiền tố chung (cộng vào trước mọi đường dẫn): {prefix}")
+    shown = text_lines[:limit]
+    lines.extend(shown)
+    if len(text_lines) > limit:
+        lines.append(f"... và {len(text_lines) - limit} file text nữa")
+    remaining = max(limit - len(shown), 20)
+    for folder, count in binary_dirs.most_common(remaining):
+        lines.append(f"[{count} file nhị phân] {folder}")
     return "\n".join(lines)
 
 
