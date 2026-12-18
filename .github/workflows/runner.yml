@@ -47,12 +47,12 @@ jobs:
       EXE_ETA_FALLBACK_SECONDS: "300"
       AI_BASE_URL: http://127.0.0.1:11434/v1
       AI_API_KEY: ""
-      AI_MODEL: dolphin3:8b
-      # CPU-only runner: ~5-6k prompt tokens take ~4-6 min; keep context small
-      # enough to finish inside AI_TIMEOUT on 4 vCPU.
+      AI_MODEL: qwen2.5-coder:7b
+      # CPU-only runner: keep prompt small enough to finish inside AI_TIMEOUT,
+      # while giving the coder model enough context for source edits.
       AI_TIMEOUT: "1200"
-      AI_MAX_TOKENS: "6144"
-      AI_CONTEXT_CHARS: "9000"
+      AI_MAX_TOKENS: "8192"
+      AI_CONTEXT_CHARS: "12000"
       AI_TEMPERATURE: "0.2"
       GITHUB_DATA_REPO: Kobthaha/onichan-builder-data
       DATA_BRANCH: main
@@ -77,6 +77,15 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+
+      - name: Install archive tools
+        run: |
+          set -e
+          sudo apt-get update -qq
+          for pkg in p7zip-full p7zip-rar unrar-free unar; do
+            sudo apt-get install -y -qq "$pkg" || true
+          done
+          command -v 7z || command -v 7zz || true
 
       - name: Install Python dependencies
         run: python -m pip install -r requirements.txt

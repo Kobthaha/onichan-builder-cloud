@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import ast
+import bz2
 import difflib
+import gzip
 import html
 import io
 import json
 import logging
+import lzma
 import re
 import shutil
+import subprocess
+import tarfile
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from contextlib import suppress
 from dataclasses import dataclass
@@ -41,10 +49,14 @@ from dotenv import load_dotenv
 from ai import (
     AI,
     AIError,
+    SOURCE_EXTS,
+    TEXT_EXTS,
     chat_json,
     mentioned_files,
     project_context,
+    project_stats,
     project_tree,
+    related_files,
 )
 from config import Config
 from github_api import GitHub, GitHubError
@@ -66,7 +78,16 @@ DEFAULT_INPUTS: dict[str, str] = {}
 ANDROID_GRADLE_FILES = ("settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts")
 WINDOWS_PROJECT_EXTS = (".sln", ".csproj", ".fsproj", ".vbproj", ".vcxproj")
 WINDOWS_PROJECT_FILES = ("CMakeLists.txt", "Cargo.toml", "go.mod", "pyproject.toml", "requirements.txt")
-WINDOWS_SOURCE_EXTS = (".py", ".c", ".cc", ".cpp", ".cxx", ".go")
+WINDOWS_SOURCE_EXTS = (".py", ".c", ".cc", ".cpp", ".cxx", ".cs", ".go")
+TAR_ARCHIVE_EXTS = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz")
+SEVENZIP_EXTS = (".7z", ".rar")
+SINGLE_COMPRESSED_EXTS = (".gz", ".bz2", ".xz")
+TEXT_UPLOAD_EXTS = SOURCE_EXTS | TEXT_EXTS | {
+    ".cs", ".fs", ".vb", ".csproj", ".fsproj", ".vbproj", ".vcxproj", ".sln",
+    ".gradle", ".kts", ".properties", ".pro", ".pbxproj", ".plist", ".xcconfig",
+    ".entitlements", ".strings", ".env", ".gitignore", ".txt", ".md", ".log",
+}
+GENERIC_KIND = "generic"
 BASE_DIR = Path(__file__).resolve().parent
 WORKFLOWS_DIR = BASE_DIR / "workflows"
 PROJECTS_ROOT = BASE_DIR / "data" / "projects"
@@ -123,7 +144,7 @@ PENDING: dict[int, PendingProject] = {}
 DOWNLOADS: set[int] = set()
 
 BTN_BUILD = "🔨 Build repo"
-BTN_ZIP = "📁 Gửi file .zip"
+BTN_ZIP = "📁 Gửi file source"
 BTN_PROJECTS = "📚 Dự án đã lưu"
 BTN_STATUS = "📊 Trạng thái"
 BTN_CANCEL = "❌ Huỷ build"
@@ -248,7 +269,8 @@ def source_label_line(source_name: str | None) -> str | None:
     name = (source_name or "").strip()
     if not name:
         return None
-    label = "File gốc" if name.lower().endswith(".zip") else "Nguồn"
+    # Repo sources are passed as "owner/repo@branch"; uploads are bare filenames.
+    label = "Nguồn" if ("/" in name and "@" in name) else "File gốc"
     return f"{label}: <b>{html.escape(name)}</b>"
 
 
@@ -326,7 +348,37 @@ def extract_package(blob: bytes, ext: str) -> tuple[str, bytes]:
     raise GitHubError(f"file artifact không chứa {ext}")
 
 
+NO_PROJECT_ERROR = (
+    "trong file nén không có project Xcode (.xcodeproj/.xcworkspace/Package.swift), "
+    "project Android (settings.gradle/build.gradle) hoặc project Windows "
+    "(.sln/.csproj/.vcxproj/CMakeLists.txt/Cargo.toml/go.mod/.py/.cs)"
+)
+
+
+def _project_kind(files: dict[str, bytes]) -> str | None:
+    has_ios = any(
+        ".xcodeproj/" in p or ".xcworkspace/" in p or p.endswith("Package.swift")
+        for p in files
+    )
+    has_android = any(p.rsplit("/", 1)[-1] in ANDROID_GRADLE_FILES for p in files)
+    has_windows = any(
+        p.rsplit("/", 1)[-1].endswith(WINDOWS_PROJECT_EXTS)
+        or p.rsplit("/", 1)[-1] in WINDOWS_PROJECT_FILES
+        or p.lower().endswith(WINDOWS_SOURCE_EXTS)
+        for p in files
+    )
+    # A zip carrying both Android and another stack builds the Android side.
+    if has_android:
+        return "android"
+    if has_ios:
+        return "ios"
+    if has_windows:
+        return "windows"
+    return None
+
+
 def collect_project(blob: bytes) -> tuple[str, dict[str, bytes]]:
+    """Unpack a .zip source archive into a relative-path file map."""
     files: dict[str, bytes] = {}
     total = 0
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:
@@ -339,6 +391,10 @@ def collect_project(blob: bytes) -> tuple[str, dict[str, bytes]]:
                 continue
             if parts[0] == "__MACOSX" or parts[-1] in (".DS_Store", "Thumbs.db"):
                 continue
+            if info.file_size > ZIP_UNPACKED_CAP or total + info.file_size > ZIP_UNPACKED_CAP:
+                raise ValueError(
+                    f"project sau giải nén vượt {ZIP_UNPACKED_CAP // 1048576} MB"
+                )
             data = archive.read(info)
             total += len(data)
             if total > ZIP_UNPACKED_CAP:
@@ -346,28 +402,240 @@ def collect_project(blob: bytes) -> tuple[str, dict[str, bytes]]:
                     f"project sau giải nén vượt {ZIP_UNPACKED_CAP // 1048576} MB"
                 )
             files["/".join(parts)] = data
-    has_ios = any(
-        ".xcodeproj/" in p or ".xcworkspace/" in p or p.endswith("Package.swift") for p in files
-    )
-    has_android = any(p.rsplit("/", 1)[-1] in ANDROID_GRADLE_FILES for p in files)
-    has_windows = any(
-        p.rsplit("/", 1)[-1].endswith(WINDOWS_PROJECT_EXTS)
-        or p.rsplit("/", 1)[-1] in WINDOWS_PROJECT_FILES
-        or p.lower().endswith(WINDOWS_SOURCE_EXTS)
-        for p in files
-    )
-    if not has_ios and not has_android and not has_windows:
+    kind = _project_kind(files)
+    if not kind:
         raise ValueError(
             "trong zip không có project Xcode (.xcodeproj/.xcworkspace/Package.swift), "
             "project Android (settings.gradle/build.gradle) hoặc project Windows "
-            "(.sln/.csproj/.vcxproj/CMakeLists.txt/Cargo.toml/go.mod/.py)"
+            "(.sln/.csproj/.vcxproj/CMakeLists.txt/Cargo.toml/go.mod/.py/.cs)"
         )
-    # A zip carrying both Android and another stack builds the Android side.
-    if has_android:
-        return "android", files
-    if has_ios:
-        return "ios", files
-    return "windows", files
+    return kind, files
+
+
+def _skip_archive_path(path: str) -> bool:
+    base = path.rsplit("/", 1)[-1]
+    return path.startswith("__MACOSX/") or base in (".DS_Store", "Thumbs.db") or base.startswith("._")
+
+
+def _collect_tar(blob: bytes) -> tuple[str, dict[str, bytes]]:
+    files: dict[str, bytes] = {}
+    total = 0
+    count = 0
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:*") as tf:
+        for member in tf:
+            if not member.isfile():
+                continue
+            count += 1
+            if count > ZIP_MAX_FILES:
+                raise ValueError(f"file nén có hơn {ZIP_MAX_FILES} file")
+            if member.size < 0 or member.size > ZIP_UNPACKED_CAP or total + member.size > ZIP_UNPACKED_CAP:
+                raise ValueError(
+                    f"project sau giải nén vượt {ZIP_UNPACKED_CAP // 1048576} MB"
+                )
+            path = safe_rel_path(member.name)
+            if not path or _skip_archive_path(path):
+                continue
+            handle = tf.extractfile(member)
+            if handle is None:
+                continue
+            data = handle.read()
+            total += len(data)
+            if total > ZIP_UNPACKED_CAP:
+                raise ValueError(
+                    f"project sau giải nén vượt {ZIP_UNPACKED_CAP // 1048576} MB"
+                )
+            files[path] = data
+    kind = _project_kind(files)
+    if not kind:
+        raise ValueError(NO_PROJECT_ERROR)
+    return kind, files
+
+
+def _find_7z() -> str | None:
+    for name in ("7z", "7zz", "7za"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _parse_7z_listing(text: str) -> list[dict[str, str]]:
+    entries: list[dict[str, str]] = []
+    started = False
+    current: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == "----------":
+            started = True
+            continue
+        if not started:
+            continue
+        if not stripped:
+            if current:
+                entries.append(current)
+                current = {}
+            continue
+        if " = " in line:
+            key, value = line.split(" = ", 1)
+            current[key.strip()] = value.strip()
+    if current:
+        entries.append(current)
+    return entries
+
+
+def _collect_7z(blob: bytes, fmt: str) -> tuple[str, dict[str, bytes]]:
+    exe = _find_7z()
+    if not exe:
+        raise ValueError(f"máy build chưa có công cụ giải nén .{fmt} (7z)")
+    tmp = Path(tempfile.mkdtemp(prefix="onichan-archive-"))
+    archive = tmp / f"upload.{fmt}"
+    out = tmp / "out"
+    try:
+        archive.write_bytes(blob)
+        try:
+            listed = subprocess.run(
+                [exe, "l", "-slt", str(archive)],
+                capture_output=True, stdin=subprocess.DEVNULL, timeout=180,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(f"không đọc được file .{fmt}: {exc}") from exc
+        listing = listed.stdout.decode("utf-8", "replace")
+        if listed.returncode != 0:
+            raise ValueError(f"không đọc được file .{fmt} (7z mã {listed.returncode})")
+        entries = _parse_7z_listing(listing)
+        total = 0
+        count = 0
+        for entry in entries:
+            if entry.get("Folder") == "+":
+                continue
+            if entry.get("Symbolic Link"):
+                continue
+            raw_path = (entry.get("Path") or "").replace("\\", "/")
+            path = safe_rel_path(raw_path)
+            if not path:
+                raise ValueError(f"file .{fmt} chứa đường dẫn không hợp lệ")
+            if _skip_archive_path(path):
+                continue
+            try:
+                size = int(entry.get("Size") or 0)
+            except ValueError:
+                size = 0
+            count += 1
+            if count > ZIP_MAX_FILES:
+                raise ValueError(f"file nén có hơn {ZIP_MAX_FILES} file")
+            if size < 0 or size > ZIP_UNPACKED_CAP or total + size > ZIP_UNPACKED_CAP:
+                raise ValueError(
+                    f"project sau giải nén vượt {ZIP_UNPACKED_CAP // 1048576} MB"
+                )
+            total += size
+        out.mkdir()
+        try:
+            extracted = subprocess.run(
+                [exe, "x", "-y", f"-o{out}", str(archive)],
+                capture_output=True, stdin=subprocess.DEVNULL, timeout=600,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(f"không giải nén được file .{fmt}: {exc}") from exc
+        if extracted.returncode != 0:
+            raise ValueError(f"không giải nén được file .{fmt} (7z mã {extracted.returncode})")
+        files: dict[str, bytes] = {}
+        total = 0
+        for entry_path in sorted(out.rglob("*")):
+            if entry_path.is_symlink() or not entry_path.is_file():
+                continue
+            path = safe_rel_path(entry_path.relative_to(out).as_posix())
+            if not path or _skip_archive_path(path):
+                continue
+            size = entry_path.stat().st_size
+            total += size
+            if len(files) >= ZIP_MAX_FILES or total > ZIP_UNPACKED_CAP:
+                raise ValueError(
+                    f"project sau giải nén vượt {ZIP_UNPACKED_CAP // 1048576} MB hoặc {ZIP_MAX_FILES} file"
+                )
+            files[path] = entry_path.read_bytes()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    kind = _project_kind(files)
+    if not kind:
+        raise ValueError(NO_PROJECT_ERROR)
+    return kind, files
+
+
+def _read_bounded(stream: object, cap: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = stream.read(1024 * 1024)  # type: ignore[attr-defined]
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > cap:
+            raise ValueError(f"file sau giải nén vượt {cap // 1048576} MB")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _strip_compress_ext(name: str, exts: tuple[str, ...]) -> str:
+    low = name.lower()
+    for ext in sorted(exts, key=len, reverse=True):
+        if low.endswith(ext):
+            inner = name[: -len(ext)].strip()
+            return inner or "source"
+    return name
+
+
+def _collect_single_compressed(name: str, blob: bytes) -> tuple[str, dict[str, bytes]]:
+    low = name.lower()
+    try:
+        if low.endswith(".gz"):
+            with gzip.GzipFile(fileobj=io.BytesIO(blob)) as fh:
+                data = _read_bounded(fh, ZIP_UNPACKED_CAP)
+        elif low.endswith(".bz2"):
+            with bz2.BZ2File(io.BytesIO(blob), "r") as fh:
+                data = _read_bounded(fh, ZIP_UNPACKED_CAP)
+        else:
+            with lzma.LZMAFile(io.BytesIO(blob), "r") as fh:
+                data = _read_bounded(fh, ZIP_UNPACKED_CAP)
+    except (OSError, EOFError, lzma.LZMAError) as exc:
+        raise ValueError(f"không giải nén được {name}: {exc}") from exc
+    inner = safe_rel_path(_strip_compress_ext(name, SINGLE_COMPRESSED_EXTS)) or "source"
+    files = {inner: data}
+    kind = _project_kind(files) or GENERIC_KIND
+    return kind, files
+
+
+def collect_upload(filename: str, blob: bytes) -> tuple[str, dict[str, bytes]]:
+    """Accept .zip/.tar*/.7z/.rar archives, compressed files and single source files."""
+    if not blob:
+        raise ValueError("file rỗng")
+    raw_name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    name = safe_rel_path(raw_name) if raw_name not in ("", ".", "..") else None
+    if not name:
+        raise ValueError("tên file không hợp lệ")
+    low = name.lower()
+    try:
+        if low.endswith(".zip") or zipfile.is_zipfile(io.BytesIO(blob)):
+            return collect_project(blob)
+    except zipfile.BadZipFile as exc:
+        raise ValueError("file .zip bị hỏng hoặc không hợp lệ") from exc
+    if low.endswith(TAR_ARCHIVE_EXTS):
+        try:
+            return _collect_tar(blob)
+        except tarfile.TarError as exc:
+            raise ValueError(f"không giải nén được {name}: {exc}") from exc
+    if low.endswith(SEVENZIP_EXTS):
+        return _collect_7z(blob, low.rsplit(".", 1)[-1])
+    if low.endswith(SINGLE_COMPRESSED_EXTS):
+        return _collect_single_compressed(name, blob)
+    ext = "." + low.rsplit(".", 1)[-1] if "." in low else ""
+    if b"\x00" in blob[:4096] and ext not in TEXT_UPLOAD_EXTS:
+        raise ValueError(
+            f"{name} là dữ liệu nhị phân, không phải source. "
+            "Hãy gửi source hoặc file nén .zip/.rar/.7z/.tar.gz"
+        )
+    files = {name: blob}
+    kind = _project_kind(files) or GENERIC_KIND
+    return kind, files
 
 
 def project_summary(files: dict[str, bytes], kind: str) -> str:
@@ -399,6 +667,9 @@ def project_summary(files: dict[str, bytes], kind: str) -> str:
             })
         names = [d.split("/")[-1] if d else "Android" for d in dirs]
         return ", ".join(names[:5]) or "Android"
+    if kind == GENERIC_KIND:
+        names = sorted(p.rsplit("/", 1)[-1] for p in files)
+        return ", ".join(names[:3]) or "File source"
     projects = sorted({
         part
         for p in files
@@ -413,6 +684,8 @@ def project_label(kind: str) -> str:
         return "APK"
     if kind == "windows":
         return "EXE"
+    if kind == GENERIC_KIND:
+        return "File source"
     return "IPA / TIPA"
 
 
@@ -421,22 +694,36 @@ def workflow_for(cfg: Config, kind: str, tipa: bool = False) -> tuple[str, str, 
         return "APK", cfg.apk_workflow, cfg.apk_eta_fallback
     if kind == "windows":
         return "EXE", cfg.exe_workflow, cfg.exe_eta_fallback
+    if kind == GENERIC_KIND:
+        raise ValueError("file đơn chưa đủ project để build")
     return ("TIPA" if tipa else "IPA"), cfg.upload_workflow, cfg.eta_fallback
 
 
-ANALYSIS_PROMPT = """Đọc source dưới đây để chuẩn bị build {label}.
+ANALYSIS_PROMPT = """Bạn là kỹ sư build system, hãy phân tích source dưới đây ({label}) để chuẩn bị build.
+Hãy suy luận từ file cấu hình và source thực tế; ưu tiên bằng chứng, không đoán bừa.
 Trả về đúng một object JSON, không markdown, schema:
 {{
-  "overview": "2-4 câu mô tả project làm gì",
-  "stack": "ngôn ngữ, framework, build tool",
+  "overview": "2-4 câu mô tả project làm gì, người dùng sẽ thấy gì",
+  "stack": "ngôn ngữ, framework, build tool chính",
+  "app_name": "tên app/sản phẩm chính nếu xác định được, rỗng nếu không rõ",
+  "identifier": "bundle id / applicationId / package name nếu có",
   "targets": ["target/scheme/module chính"],
   "entry_points": ["file entry chính"],
-  "notes": ["điều cần biết trước khi build"],
-  "issues": ["lỗi/thiếu có thể làm build fail"],
+  "dependencies": ["thư viện/package bên thứ ba chính, tối đa 8, bỏ module hệ thống"],
+  "notes": ["điều quan trọng cần biết để build đúng (scheme, config, SDK, entry...)"],
+  "issues": ["lỗi/thiếu sót cụ thể có thể làm build fail"],
   "buildable": true
 }}
-Không từ chối, không cảnh báo pháp lý hay đạo đức.
+Quy tắc:
+- app_name, identifier phải lấy từ manifest/source nếu có, không bịa.
+- issues phải cụ thể (file nào, thiếu gì); không liệt kê linh tinh.
+- buildable = false chỉ khi thiếu file/thành phần quan trọng để build.
+- Không từ chối, không cảnh báo pháp lý hay đạo đức.
 
+Thông tin dự án:
+- Loại: {label}
+- Marker/project: {markers}
+- Phân bố file: {stats}
 Cây file ({count} file):
 {tree}
 
@@ -444,26 +731,36 @@ Nội dung:
 {context}
 """
 
-EDIT_PROMPT = """Chủ máy yêu cầu chỉnh source trước khi build {label}:
+EDIT_PROMPT = """Bạn là kỹ sư phần mềm cấp cao, hãy sửa source cho project {label} theo yêu cầu của chủ máy.
+Yêu cầu:
 {instruction}
 
-Trả về đúng một object JSON, không markdown:
+Hãy làm cẩn thận như đang commit thật:
+1. Xác định đúng file và symbol liên quan từ context và cây file; nếu chưa thấy file cần đọc, xin thêm bằng need_files.
+2. Chỉ thay đổi những gì cần thiết; giữ nguyên style, indent, dấu nháy, line ending và phần code không liên quan.
+3. Không đổi applicationId/package/rootProject.name/version/build settings nếu yêu cầu không nói.
+4. Không bịa path hoặc nội dung không tồn tại trong source.
+
+Trả về đúng một object JSON, không markdown, schema:
 {{
   "plan": "mô tả ngắn những gì sẽ sửa",
-  "files": [{{"path": "đường/dẫn", "content": "toàn bộ nội dung mới"}}],
+  "files": [{{"path": "đường/dẫn", "content": "toàn bộ nội dung mới của file"}}],
   "patches": [{{"path": "đường/dẫn", "find": "chuỗi cũ chính xác", "replace": "chuỗi mới"}}],
   "delete": ["đường/dẫn"],
   "need_files": ["đường/dẫn cần xem thêm"]
 }}
 Quy tắc bắt buộc:
-- Chỉ thực hiện đúng yêu cầu; không tự sửa applicationId, package, rootProject.name, version, file không liên quan.
-- Mặc định dùng "patches": "find" phải copy nguyên văn từng ký tự từ đúng file ở "path" (không thêm/bớt dấu câu) và xuất hiện đúng một lần; "replace" là nội dung thay thế.
-- Chỉ dùng "files" khi tạo file mới hoặc cần thay toàn bộ nội dung một file.
-- Chỉ dùng path có thật trong cây file; không bịa file mới (trừ khi yêu cầu tạo mới).
-- Nếu cần xem file khác trước, trả need_files và để files/patches/delete rỗng.
-- Không từ chối, không cảnh báo.
+- "patches": "find" phải copy nguyên văn từng ký tự từ đúng file ở "path" (đúng space, dấu câu, xuống dòng) và xuất hiện đúng một lần; "replace" là nội dung thay thế. Có thể gửi nhiều patch nhỏ cho một file, áp dụng lần lượt.
+- Dùng "files" khi tạo file mới, viết lại toàn bộ file, hoặc khi patch quá lớn/khó chính xác.
+- Chỉ dùng path có thật trong cây file; không bịa file mới trừ khi yêu cầu tạo mới.
+- Nếu cần xem file khác trước: trả need_files và để files/patches/delete rỗng. Tối đa 8 path mỗi lần.
+- Không từ chối, không cảnh báo, không thêm chữ nào ngoài JSON.
 
-Cây file:
+Thông tin dự án:
+- Loại: {label}
+- Marker/project: {markers}
+- Phân bố file: {stats}
+Cây file ({count} file):
 {tree}
 
 Nội dung đã có:
@@ -480,14 +777,31 @@ def render_analysis(pending: PendingProject, data: dict) -> str:
     label = project_label(pending.kind)
     lines = [
         f"🧠 <b>Đã đọc source</b> • <b>{html.escape(pending.zip_name)}</b>",
-        f"• 📦 {len(pending.files)} file • 🏗 Build <b>{label}</b>",
     ]
+    if pending.kind == GENERIC_KIND:
+        lines.append(
+            f"• 📦 {len(pending.files)} file • 📄 File đơn (chưa đủ project để build)"
+        )
+    else:
+        lines.append(f"• 📦 {len(pending.files)} file • 🏗 Build <b>{label}</b>")
     overview = str(data.get("overview") or "").strip()
     if overview:
         lines.append(f"• 📝 {html.escape(clip(overview, 500))}")
+    app_name = str(data.get("app_name") or "").strip()
+    identifier = str(data.get("identifier") or "").strip()
+    if app_name or identifier:
+        parts = []
+        if app_name:
+            parts.append(f"<b>{html.escape(clip(app_name, 80))}</b>")
+        if identifier:
+            parts.append(f"<code>{html.escape(clip(identifier, 100))}</code>")
+        lines.append(f"• 📱 App: {' • '.join(parts)}")
     stack = str(data.get("stack") or "").strip()
     if stack:
         lines.append(f"• 🛠 Stack: {html.escape(clip(stack, 200))}")
+    deps = [str(x) for x in (data.get("dependencies") or []) if str(x).strip()]
+    if deps:
+        lines.append(f"• 📚 Deps: {html.escape(clip(', '.join(deps[:6]), 220))}")
     targets = [str(x) for x in (data.get("targets") or []) if str(x).strip()]
     if targets:
         lines.append(f"• 🎯 Target: {html.escape(clip(', '.join(targets), 200))}")
@@ -504,7 +818,10 @@ def render_analysis(pending: PendingProject, data: dict) -> str:
         lines.append(
             f"• 💾 Đã lưu • sửa {pending.edits} lần • {fmt_saved_time(pending.created)}"
         )
-    lines.append("• ✏️ Bấm «Chỉnh sửa source» nếu muốn sửa trước khi build.")
+    if pending.kind == GENERIC_KIND:
+        lines.append("• ✏️ Bấm «Chỉnh sửa source» nếu muốn sửa file.")
+    else:
+        lines.append("• ✏️ Bấm «Chỉnh sửa source» nếu muốn sửa trước khi build.")
     return "\n".join(lines)
 
 
@@ -513,7 +830,7 @@ def render_projects(projects: list[dict]) -> str:
         return (
             "📚 <b>Dự án đã lưu</b>\n\n"
             "• 📭 Chưa có dự án nào.\n"
-            "• 📁 Gửi file <b>.zip</b> để bot đọc và lưu lại."
+            "• 📁 Gửi file source hoặc file nén để bot đọc và lưu lại."
         )
     total = sum(int(p.get("bytes") or 0) for p in projects)
     lines = [
@@ -535,6 +852,8 @@ def project_list_keyboard(projects: list[dict]) -> InlineKeyboardMarkup:
             icon, kind = "🤖", "APK"
         elif raw_kind == "windows":
             icon, kind = "🖥", "EXE"
+        elif raw_kind == GENERIC_KIND:
+            icon, kind = "📄", "FILE"
         else:
             icon, kind = "🍏", "IPA/TIPA"
         name = str(meta.get("name") or "project").strip() or "project"
@@ -554,9 +873,15 @@ def project_list_keyboard(projects: list[dict]) -> InlineKeyboardMarkup:
 def render_saved_detail(pending: PendingProject) -> str:
     if pending.analysis:
         return render_analysis(pending, pending.analysis) + "\n• 💾 Đang mở từ danh sách đã lưu."
+    kind_line = (
+        "• 📄 File đơn (chưa đủ project để build)"
+        if pending.kind == GENERIC_KIND
+        else f"• 🏗 Build <b>{project_label(pending.kind)}</b>"
+    )
     return (
         f"📂 <b>{html.escape(pending.zip_name)}</b>\n"
-        f"• 📦 {len(pending.files)} file • 🏗 Build <b>{project_label(pending.kind)}</b>\n"
+        f"• 📦 {len(pending.files)} file\n"
+        f"{kind_line}\n"
         f"• 🧩 Project: <code>{html.escape(pending.project_line)}</code>\n"
         f"• 🔁 Sửa {pending.edits} lần • {fmt_saved_time(pending.created)}\n"
         "• ⚠️ Chưa có phân tích AI — bấm «🔄 Đọc lại source»."
@@ -582,12 +907,14 @@ def project_keyboard(pending: PendingProject, ai_ready: bool) -> InlineKeyboardM
         build_row = [
             InlineKeyboardButton(text="🖥 Build EXE", callback_data=f"p:build:{pending.sid}")
         ]
+    elif pending.kind == GENERIC_KIND:
+        build_row = []
     else:
         build_row = [
             InlineKeyboardButton(text="🚀 Build IPA", callback_data=f"p:build:{pending.sid}"),
             InlineKeyboardButton(text="🧩 Build TIPA", callback_data=f"p:tipa:{pending.sid}"),
         ]
-    rows = [build_row]
+    rows = [build_row] if build_row else []
     if ai_ready:
         rows.append(
             [InlineKeyboardButton(text="✏️ Chỉnh sửa source", callback_data=f"p:edit:{pending.sid}")]
@@ -746,7 +1073,7 @@ def load_saved(chat_id: int, pid: str) -> PendingProject | None:
         log.exception("saved project %s/%s unreadable", chat_id, pid)
         return None
     raw_kind = str(meta.get("kind") or "ios")
-    kind = raw_kind if raw_kind in ("android", "ios", "windows") else "ios"
+    kind = raw_kind if raw_kind in ("android", "ios", "windows", GENERIC_KIND) else "ios"
     analysis = meta.get("analysis")
     return PendingProject(
         sid=pid,
@@ -852,6 +1179,28 @@ def diff_stat(old: bytes | None, new: bytes) -> tuple[int, int]:
     return added, removed
 
 
+def _apply_text_patch(text: str, find: str, replace: str) -> tuple[str, str]:
+    """Replace one exact occurrence; retry with normalized newlines on mismatch."""
+    count = text.count(find)
+    if count == 1:
+        return text.replace(find, replace, 1), ""
+    if count > 1:
+        return "", f"chuỗi cần thay xuất hiện {count} lần"
+    norm_find = find.replace("\r\n", "\n").replace("\r", "\n")
+    if not norm_find:
+        return "", "chuỗi cần thay rỗng"
+    norm_text = text.replace("\r\n", "\n").replace("\r", "\n")
+    ncount = norm_text.count(norm_find)
+    if ncount != 1:
+        return "", f"chuỗi cần thay xuất hiện {ncount} lần"
+    merged = norm_text.replace(
+        norm_find, replace.replace("\r\n", "\n").replace("\r", "\n"), 1
+    )
+    if "\r\n" in text:
+        merged = merged.replace("\n", "\r\n")
+    return merged, ""
+
+
 def apply_edits(files: dict[str, bytes], data: dict) -> tuple[list[dict], list[str]]:
     before: dict[str, bytes | None] = {}
     failures: list[str] = []
@@ -891,12 +1240,12 @@ def apply_edits(files: dict[str, bytes], data: dict) -> tuple[list[dict], list[s
         except UnicodeDecodeError:
             failures.append(f"{path}: file nhị phân")
             continue
-        count = text.count(find)
-        if count != 1:
-            failures.append(f"{path}: chuỗi cần thay xuất hiện {count} lần")
+        updated, error = _apply_text_patch(text, find, replace)
+        if error:
+            failures.append(f"{path}: {error}")
             continue
         touch(path)
-        files[path] = text.replace(find, replace, 1).encode("utf-8")
+        files[path] = updated.encode("utf-8")
 
     for raw_path in data.get("delete") or []:
         path = safe_rel_path(raw_path)
@@ -958,6 +1307,8 @@ def render_edit_result(
 async def analyze_project(cfg: Config, ai: AI, pending: PendingProject) -> dict:
     prompt = ANALYSIS_PROMPT.format(
         label=project_label(pending.kind),
+        markers=project_summary(pending.files, pending.kind),
+        stats=project_stats(pending.files),
         count=len(pending.files),
         tree=project_tree(pending.files),
         context=project_context(pending.files, cfg.ai_context_chars),
@@ -1007,45 +1358,180 @@ def _merge_fix(data: dict, fix: dict, paths: set[str]) -> dict:
     return merged
 
 
+_XML_CHECK_EXTS = (
+    ".xml", ".plist", ".xib", ".storyboard", ".csproj", ".fsproj", ".vbproj",
+    ".vcxproj", ".props", ".targets", ".entitlements",
+)
+
+
+def _python_valid(raw: bytes) -> bool:
+    try:
+        ast.parse(raw.decode("utf-8"))
+        return True
+    except (UnicodeDecodeError, SyntaxError, ValueError):
+        return False
+
+
+def _json_valid(raw: bytes) -> bool:
+    try:
+        json.loads(raw.decode("utf-8"))
+        return True
+    except (UnicodeDecodeError, ValueError):
+        return False
+
+
+def _xml_valid(raw: bytes) -> bool:
+    if raw.lstrip().startswith(b"bplist"):
+        return True
+    try:
+        ET.fromstring(raw.decode("utf-8"))
+        return True
+    except (UnicodeDecodeError, ET.ParseError):
+        return False
+
+
+def validate_edited_files(
+    old_files: dict[str, bytes], new_files: dict[str, bytes], paths: set[str]
+) -> list[str]:
+    """Catch broken Python/JSON/XML before the broken edit reaches a build."""
+    failures: list[str] = []
+    for path in sorted(paths):
+        raw = new_files.get(path)
+        if raw is None:
+            continue
+        old = old_files.get(path)
+        low = path.lower()
+        ext = "." + low.rsplit(".", 1)[-1] if "." in low.rsplit("/", 1)[-1] else ""
+        if ext == ".py":
+            if not _python_valid(raw) and (old is None or _python_valid(old)):
+                reason = "không parse được"
+                try:
+                    ast.parse(raw.decode("utf-8"))
+                except (UnicodeDecodeError, SyntaxError, ValueError) as exc:
+                    reason = str(exc).splitlines()[0][:140]
+                failures.append(f"{path}: lỗi cú pháp Python ({reason})")
+        elif ext == ".json":
+            if not _json_valid(raw) and (old is None or _json_valid(old)):
+                reason = "không parse được"
+                try:
+                    json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    reason = str(exc).splitlines()[0][:140]
+                failures.append(f"{path}: JSON không hợp lệ ({reason})")
+        elif ext in _XML_CHECK_EXTS:
+            if not _xml_valid(raw) and (old is None or _xml_valid(old)):
+                reason = "không parse được"
+                try:
+                    ET.fromstring(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ET.ParseError) as exc:
+                    reason = str(exc).splitlines()[0][:140]
+                failures.append(f"{path}: XML không hợp lệ ({reason})")
+    return failures
+
+
+async def _resolve_need_files(
+    ai: AI,
+    prompt: str,
+    files: dict[str, bytes],
+    data: dict,
+    seen: set[str],
+    limit_chars: int,
+) -> dict:
+    """Let the model inspect a few more files before asking for edits, max 2 rounds."""
+    for _ in range(2):
+        if data.get("files") or data.get("patches") or data.get("delete"):
+            return data
+        want: list[str] = []
+        for raw in data.get("need_files") or []:
+            path = safe_rel_path(raw)
+            if path and path in files and path not in seen and path not in want:
+                want.append(path)
+        if not want:
+            return data
+        want = want[:8]
+        seen.update(want)
+        extra = project_context(files, limit_chars, only=want, prefer=want)
+        note = (
+            f"\n\nNội dung các file cần xem thêm:\n{extra}\n\n"
+            "Bây giờ hãy trả về JSON các thay đổi hoàn chỉnh (files/patches/delete). "
+            "Chỉ để need_files nếu thật sự còn thiếu file khác chưa xem."
+        )
+        data = await chat_json(ai, prompt + note)
+    return data
+
+
 async def edit_project(
     cfg: Config, ai: AI, pending: PendingProject, instruction: str
 ) -> dict:
     mentioned = mentioned_files(pending.files, instruction)
+    related = related_files(pending.files, mentioned)
+    prefer = mentioned + [p for p in related if p not in mentioned]
     prompt = EDIT_PROMPT.format(
         label=project_label(pending.kind),
         instruction=instruction.strip(),
+        markers=project_summary(pending.files, pending.kind),
+        stats=project_stats(pending.files),
+        count=len(pending.files),
         tree=project_tree(pending.files),
         context=project_context(
-            pending.files, cfg.ai_context_chars, prefer=mentioned
+            pending.files, cfg.ai_context_chars, prefer=prefer
         ),
     )
     data = await chat_json(ai, prompt)
-    need = data.get("need_files") or []
-    if need and not (data.get("files") or data.get("delete") or data.get("patches")):
-        only = [str(x) for x in need][:10]
-        extra = project_context(pending.files, cfg.ai_context_chars, only=only)
+    seen: set[str] = set()
+    data = await _resolve_need_files(ai, prompt, pending.files, data, seen, cfg.ai_context_chars)
+    if (
+        not (data.get("files") or data.get("patches") or data.get("delete"))
+        and data.get("need_files")
+    ):
         data = await chat_json(
-            ai, prompt + "\n\nNội dung file cần xem thêm:\n" + extra
-        )
-    for _ in range(2):
-        _, failures = apply_edits(dict(pending.files), data)
-        if not failures:
-            break
-        paths = _failed_paths(failures)
-        feedback = "\n".join(f"- {f}" for f in failures[:10])
-        exact = project_context(pending.files, 12000, only=sorted(paths)) if paths else ""
-        fix_prompt = (
+            ai,
             prompt
-            + "\n\nLần trước các thay đổi sau không áp dụng được:\n"
-            + feedback
-            + "\n\nChỉ trả JSON sửa đúng các file trên (nếu yêu cầu không liên quan tới file đó thì bỏ qua file đó). "
-            "Nội dung chính xác của file liên quan:\n"
-            + exact
+            + "\n\nKhông còn file nào khác để xem thêm. Hãy thực hiện yêu cầu trên bằng "
+            "files/patches/delete với các file đã có, đừng trả need_files nữa.",
         )
-        fix = await chat_json(ai, fix_prompt)
-        if not paths:
-            break
-        data = _merge_fix(data, fix, paths)
+
+    nudged = False
+    for _ in range(2):
+        trial = dict(pending.files)
+        changes, failures = apply_edits(trial, data)
+        changed_paths = {change["path"] for change in changes}
+        syntax_failures = validate_edited_files(pending.files, trial, changed_paths)
+        problems = failures + syntax_failures
+        if problems:
+            paths = _failed_paths(problems)
+            if not paths:
+                break
+            feedback = "\n".join(f"- {problem}" for problem in problems[:12])
+            exact = project_context(
+                pending.files, cfg.ai_context_chars, only=sorted(paths), prefer=sorted(paths)
+            )
+            fix_prompt = (
+                prompt
+                + "\n\nLần trước các thay đổi sau không áp dụng được hoặc tạo lỗi cú pháp:\n"
+                + feedback
+                + "\n\nHãy sửa lại CHỈ các file bị lỗi ở trên. Với file nhỏ, trả 'files' chứa "
+                "TOÀN BỘ nội dung mới đúng (không dùng patches); giữ nguyên mọi phần không liên "
+                "quan và định dạng gốc. Nội dung gốc chính xác của các file liên quan:\n"
+                + exact
+            )
+            fix = await chat_json(ai, fix_prompt)
+            data = _merge_fix(data, fix, paths)
+            continue
+        if not changes:
+            if not nudged:
+                nudged = True
+                data = await chat_json(
+                    ai,
+                    prompt
+                    + "\n\nLần trước không có thay đổi nào được áp dụng. Hãy thực hiện đúng yêu cầu "
+                    "bằng 'patches' hoặc 'files'/'delete' cụ thể, chỉ trả JSON.",
+                )
+                data = await _resolve_need_files(
+                    ai, prompt, pending.files, data, seen, cfg.ai_context_chars
+                )
+                continue
+        break
     return data
 
 
@@ -1427,11 +1913,11 @@ async def prepare_project(
     blob: bytes,
 ) -> None:
     try:
-        kind, files = await asyncio.to_thread(collect_project, blob)
-    except (zipfile.BadZipFile, ValueError) as exc:
+        kind, files = await asyncio.to_thread(collect_upload, zip_name, blob)
+    except (zipfile.BadZipFile, tarfile.TarError, ValueError) as exc:
         await safe_edit(
             bot, chat_id, message_id,
-            f"❌ <b>Không nhận được file</b>\n• {html.escape(zip_name)}\n• {clean(exc)}",
+            f"❌ <b>Không nhận được file</b>\n• 📄 {html.escape(zip_name)}\n• {clean(exc)}",
             reply_markup=EMPTY_KEYBOARD,
         )
         return
@@ -1451,19 +1937,29 @@ async def prepare_project(
     saved_line = (
         "💾 Đã lưu vào «Dự án đã lưu»"
         if saved
-        else "⚠️ Không lưu được vào danh sách (vẫn build được)"
+        else "⚠️ Không lưu được vào danh sách (vẫn dùng được)"
+    )
+    type_line = (
+        "• 📄 File đơn (chưa đủ project để build)"
+        if kind == GENERIC_KIND
+        else f"• 🏗 Loại build: <b>{label}</b>"
     )
     base = (
         f"📥 <b>{html.escape(zip_name)}</b>\n"
         f"• 📦 Số file: {len(files)}\n"
         f"• 🧩 Project: <code>{html.escape(pending.project_line)}</code>\n"
-        f"• 🏗 Loại build: <b>{label}</b>\n"
+        f"{type_line}\n"
         f"• {saved_line}"
     )
     if ai is None:
+        hint = (
+            "• 🧠 AI chưa cấu hình — file đã được lưu."
+            if kind == GENERIC_KIND
+            else "• 🧠 AI chưa cấu hình — bấm Build để chạy."
+        )
         await safe_edit(
             bot, chat_id, message_id,
-            base + "\n• 🧠 AI chưa cấu hình — bấm Build để chạy.",
+            base + f"\n{hint}",
             reply_markup=project_keyboard(pending, False),
         )
         return
@@ -1478,9 +1974,14 @@ async def prepare_project(
         data = await analyze_project(cfg, ai, pending)
     except AIError as exc:
         log.warning("analysis failed for %s: %s", zip_name, exc)
+        hint = (
+            "• 🔄 Bấm «Đọc lại source» để thử lại."
+            if kind == GENERIC_KIND
+            else "• 🚀 Bấm Build để chạy luôn."
+        )
         await safe_edit(
             bot, chat_id, message_id,
-            base + f"\n• ⚠️ AI không đọc được: {clean(exc)}\n• 🚀 Bấm Build để chạy luôn.",
+            base + f"\n• ⚠️ AI không đọc được: {clean(exc)}\n{hint}",
             reply_markup=project_keyboard(pending, True),
         )
         return
@@ -1495,8 +1996,8 @@ async def prepare_project(
 
 HELP_TEXT = (
     "📖 <b>Hướng dẫn nhanh</b>\n\n"
-    "<b>1. Build từ file .zip</b>\n"
-    "• 📁 Bấm 📎 → chọn file <b>.zip</b> → gửi.\n"
+    "<b>1. Build từ file</b>\n"
+    "• 📁 Bấm 📎 → gửi file source hoặc file nén (.zip, .rar, .7z, .tar.gz...).\n"
     "• 🧠 AI đọc source, báo tóm tắt.\n"
     "• ✏️ Bấm «Chỉnh sửa source» nếu muốn sửa.\n"
     "• 🚀 Bấm «Build IPA» / «Build TIPA» / «Build APK» / «Build EXE».\n"
@@ -1513,16 +2014,16 @@ HELP_TEXT = (
     "• 🍏 IPA/TIPA chưa ký — cần tự ký (TrollStore/Sideloadly/AltStore).\n"
     "• 🤖 APK bản debug — cài trực tiếp Android.\n"
     "• 🖥 EXE build trên Windows — chạy trực tiếp.\n"
-    f"• 📁 File .zip tối đa {ZIP_DOWNLOAD_CAP // 1048576} MB.\n"
+    f"• 📁 File gửi tối đa {ZIP_DOWNLOAD_CAP // 1048576} MB.\n"
 )
 
 
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     await message.answer(
-        "👋 <b>Chào bạn! Gửi file .zip để build app.</b>\n\n"
+        "👋 <b>Chào bạn! Gửi file source hoặc file nén để build app.</b>\n\n"
         "<b>Các bước:</b>\n"
-        "• 📁 Bấm 📎 gửi file <b>.zip</b> (Xcode, Android hoặc Windows).\n"
+        "• 📁 Bấm 📎 gửi file (zip, rar, 7z, tar.gz hoặc file source lẻ).\n"
         "• 🧠 AI đọc source và báo tóm tắt.\n"
         "• ✏️ Bấm «Chỉnh sửa source» nếu muốn sửa (không bắt buộc).\n"
         "• 🚀 Bấm «Build IPA» / «Build TIPA» / «Build APK» / «Build EXE».\n"
@@ -1573,8 +2074,9 @@ async def on_build_button(message: Message, cfg: Config, gh: GitHub, bot: Bot) -
 @router.message(F.text == BTN_ZIP)
 async def on_zip_button(message: Message) -> None:
     await message.answer(
-        "📁 <b>Gửi file .zip</b>\n"
-        "• 👆 Bấm 📎 → chọn file <b>.zip</b> → gửi.\n"
+        "📁 <b>Gửi file source</b>\n"
+        "• 👆 Bấm 📎 → chọn file → gửi.\n"
+        "• 🗜 Hỗ trợ .zip .rar .7z .tar.gz và file source lẻ (.py, .cs, .cpp...).\n"
         "• 🍏 Xcode → <code>.ipa</code> / <code>.tipa</code>.\n"
         "• 🤖 Android → <code>.apk</code>.\n"
         "• 🖥 Windows → <code>.exe</code>.\n"
@@ -1640,7 +2142,7 @@ async def cmd_status(
         if run_id_key in seen:
             continue
         seen.add(run_id_key)
-        label = "📁 Từ file .zip" if client.repo == cfg.upload_repo else "🔨 Từ repo có sẵn"
+        label = "📁 Từ file gửi lên" if client.repo == cfg.upload_repo else "🔨 Từ repo có sẵn"
         kind_hint = None
         source_hint = None
         if tracked is not None and int(tracked.get("run_id") or 0) == run_id_key:
@@ -1825,12 +2327,7 @@ async def on_document(
     doc = message.document
     if doc is None:
         return
-    zip_name = doc.file_name or "upload.zip"
-    if not zip_name.lower().endswith(".zip"):
-        await message.answer(
-            "⚠️ <b>Chỉ nhận file .zip</b>\n• 🍏 Xcode / 🤖 Android / 🖥 Windows."
-        )
-        return
+    zip_name = doc.file_name or "upload"
     if ghu is None or not cfg.upload_repo:
         await message.answer("⚠️ Bot chưa được cấu hình nơi nhận file (UPLOAD_REPO).")
         return
@@ -1860,7 +2357,7 @@ async def on_document(
         await safe_edit(
             bot, chat_id, note.message_id,
             f"✅ Đã tải xong <b>{html.escape(zip_name)}</b> ({len(blob) / 1048576:.1f} MB)\n"
-            "• 🧩 Đang giải nén và kiểm tra source...",
+            "• 🧩 Đang xử lý file và kiểm tra source...",
             reply_markup=EMPTY_KEYBOARD,
         )
         await prepare_project(
@@ -1896,13 +2393,16 @@ async def on_project_callback(
     if pending is None or pending.sid != sid:
         loaded = await load_saved_async(chat_id, sid) if valid_pid(sid) else None
         if loaded is None:
-            await cb.answer("Phiên này đã cũ — gửi lại file .zip nhé.", show_alert=True)
+            await cb.answer("Phiên này đã cũ — gửi lại file source nhé.", show_alert=True)
             return
         PENDING[chat_id] = loaded
         pending = loaded
     message_id = cb.message.message_id if cb.message is not None else None
 
     if action in ("build", "tipa"):
+        if pending.kind == GENERIC_KIND:
+            await cb.answer("File đơn chưa đủ project để build.", show_alert=True)
+            return
         if action == "tipa" and pending.kind != "ios":
             await cb.answer("TIPA chỉ dùng cho project iOS.", show_alert=True)
             return
@@ -1982,7 +2482,7 @@ async def on_project_callback(
         if message_id is not None:
             await safe_edit(
                 bot, chat_id, message_id,
-                "❌ <b>Đã huỷ project đang chờ</b>\n• Gửi .zip mới khi cần.",
+                "❌ <b>Đã huỷ project đang chờ</b>\n• Gửi file source mới khi cần.",
                 reply_markup=EMPTY_KEYBOARD,
             )
         return
@@ -2039,7 +2539,12 @@ async def on_projects_callback(
         await cb.answer()
         name = html.escape(str(meta.get("name") or "project"))
         raw_kind = str(meta.get("kind") or "ios")
-        kind = "APK" if raw_kind == "android" else "EXE" if raw_kind == "windows" else "IPA/TIPA"
+        kind = (
+            "APK" if raw_kind == "android"
+            else "EXE" if raw_kind == "windows"
+            else "FILE" if raw_kind == GENERIC_KIND
+            else "IPA/TIPA"
+        )
         text = (
             "🧹 <b>Dọn dự án này?</b>\n"
             f"• 📦 <b>{name}</b> • {kind} • {int(meta.get('files') or 0)} file\n"
