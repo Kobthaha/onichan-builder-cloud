@@ -35,6 +35,8 @@ jobs:
       DISPATCH_TIMEOUT: "180"
       BUILD_TIMEOUT: "2400"
       MAX_DOWNLOAD_MB: "200"
+      TELEGRAM_API_BASE: http://127.0.0.1:8081
+      TELEGRAM_API_LOCAL: "1"
       UPLOAD_REPO: Kobthaha/ipa-builds
       UPLOAD_WORKFLOW: build-ipa.yml
       APK_WORKFLOW: build-apk.yml
@@ -46,9 +48,9 @@ jobs:
       AI_MODEL: dolphin3:8b
       # CPU-only runner: ~5-6k prompt tokens take ~4-6 min; keep context small
       # enough to finish inside AI_TIMEOUT on 4 vCPU.
-      AI_TIMEOUT: "1800"
-      AI_MAX_TOKENS: "8192"
-      AI_CONTEXT_CHARS: "12000"
+      AI_TIMEOUT: "1200"
+      AI_MAX_TOKENS: "6144"
+      AI_CONTEXT_CHARS: "9000"
       AI_TEMPERATURE: "0.2"
       GITHUB_DATA_REPO: Kobthaha/onichan-builder-data
       DATA_BRANCH: main
@@ -60,9 +62,11 @@ jobs:
       OLLAMA_HOST: 127.0.0.1:11434
       OLLAMA_MODELS: /home/runner/.ollama/models
       OLLAMA_KEEP_ALIVE: 30m
-      OLLAMA_CONTEXT_LENGTH: "32768"
+      OLLAMA_CONTEXT_LENGTH: "16384"
       OLLAMA_NUM_PARALLEL: "1"
       OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_FLASH_ATTENTION: "1"
+      OLLAMA_KV_CACHE_TYPE: "q8_0"
     steps:
       - uses: actions/checkout@v4
 
@@ -80,6 +84,44 @@ jobs:
           set -euo pipefail
           curl -fsSL https://ollama.com/install.sh | sh
           ollama --version
+
+      - name: Start local Telegram Bot API server
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID || '2040' }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH || 'b18441a1ff607e10a989891a5462e627' }}
+        run: |
+          set -euo pipefail
+          docker pull aiogram/telegram-bot-api:latest
+          mkdir -p "$PWD/tg-api-data"
+          docker rm -f tg-api >/dev/null 2>&1 || true
+          # Same uid as the bot + identical host/container path so getFile (--local)
+          # returns an absolute path the bot process can read directly.
+          docker run -d --name tg-api \
+            --user "$(id -u):$(id -g)" \
+            --entrypoint /usr/local/bin/telegram-bot-api \
+            -p 127.0.0.1:8081:8081 \
+            -v "$PWD/tg-api-data:$PWD/tg-api-data" \
+            -e TELEGRAM_API_ID="$TELEGRAM_API_ID" \
+            -e TELEGRAM_API_HASH="$TELEGRAM_API_HASH" \
+            aiogram/telegram-bot-api:latest \
+            --local \
+            --http-port=8081 \
+            --dir="$PWD/tg-api-data" \
+            --temp-dir=/tmp
+          for i in $(seq 1 30); do
+            if ! docker ps --format '{{.Names}}' | grep -qx tg-api; then
+              echo "local Bot API server exited" >&2
+              docker logs tg-api >&2 || true
+              exit 1
+            fi
+            if curl -fsS "http://127.0.0.1:8081/bot${TELEGRAM_BOT_TOKEN}/getMe" >/dev/null; then
+              echo "local Bot API server ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs tg-api >&2 || true
+          exit 1
 
       - name: Run bot (Ollama + Telegram)
         shell: bash
@@ -101,6 +143,7 @@ jobs:
           ollama serve > ollama-server.log 2>&1 &
           OLLAMA_PID=$!
           cleanup() {
+            docker rm -f tg-api >/dev/null 2>&1 || true
             kill "$OLLAMA_PID" 2>/dev/null || true
             wait "$OLLAMA_PID" 2>/dev/null || true
           }
@@ -118,7 +161,26 @@ jobs:
           done
           curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
           ollama pull "$AI_MODEL"
-          python -X utf8 bot.py 2>&1 | tee bot-run.log
+          # Warm the model in the background so the first source-analysis request
+          # does not also pay the cold-load cost.
+          curl -fsS -m 300 http://127.0.0.1:11434/api/generate \
+            -d "{\"model\":\"$AI_MODEL\",\"prompt\":\"\",\"stream\":false,\"keep_alive\":\"30m\"}" \
+            >/dev/null 2>&1 &
+          set +e
+          code=1
+          for attempt in 1 2 3; do
+            python -X utf8 bot.py 2>&1 | tee -a bot-run.log
+            code=${PIPESTATUS[0]}
+            if [ "$code" -eq 0 ]; then
+              break
+            fi
+            echo "bot exited with code $code (attempt $attempt/3)" >&2
+            if [ "$attempt" -lt 3 ]; then
+              sleep 10
+            fi
+          done
+          set -e
+          exit "$code"
 
       - name: Upload cloud logs on failure
         if: failure()

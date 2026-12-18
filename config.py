@@ -54,6 +54,8 @@ class Config:
     ai_max_tokens: int = 8192
     ai_context_chars: int = 40000
     ai_temperature: float = 0.2
+    telegram_api_base: str = ""
+    telegram_api_local: bool = False
     # Cloud persistence + self-chaining (all optional; empty/0 restores plain local mode).
     data_repo: str = ""
     data_branch: str = "main"
@@ -104,6 +106,9 @@ class Config:
             ai_max_tokens=int(_optional("AI_MAX_TOKENS", "8192")),
             ai_context_chars=int(_optional("AI_CONTEXT_CHARS", "40000")),
             ai_temperature=float(_optional("AI_TEMPERATURE", "0.2")),
+            telegram_api_base=_optional("TELEGRAM_API_BASE", "").rstrip("/"),
+            telegram_api_local=_optional("TELEGRAM_API_LOCAL", "0").strip().lower()
+            in ("1", "true", "yes", "on"),
             data_repo=_optional_repo("GITHUB_DATA_REPO"),
             data_branch=_optional("DATA_BRANCH", "main"),
             self_repo=_optional_repo("SELF_REPO"),

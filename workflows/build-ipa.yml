@@ -95,14 +95,25 @@ jobs:
           cp -R "$APP" "$RUNNER_TEMP/Payload/"
           cd "$RUNNER_TEMP"
           zip -qry "${SCHEME}.ipa" Payload
-          ls -lh "${SCHEME}.ipa"
+          # TrollStore .tipa is the same unsigned IPA archive with a .tipa extension.
+          cp -f "${SCHEME}.ipa" "${SCHEME}.tipa"
+          ls -lh "${SCHEME}.ipa" "${SCHEME}.tipa"
           echo "ipa=$RUNNER_TEMP/${SCHEME}.ipa" >> "$GITHUB_OUTPUT"
+          echo "tipa=$RUNNER_TEMP/${SCHEME}.tipa" >> "$GITHUB_OUTPUT"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
           name: ipa-${{ github.run_number }}
           path: ${{ steps.package.outputs.ipa }}
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload TIPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: tipa-${{ github.run_number }}
+          path: ${{ steps.package.outputs.tipa }}
           if-no-files-found: error
           retention-days: 3
 

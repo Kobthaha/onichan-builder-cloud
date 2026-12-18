@@ -143,10 +143,7 @@ class AI:
                 log.info("AI reply %d chars (json_mode=%s)", len(content), self._json_mode)
                 return content
             except asyncio.TimeoutError as exc:
-                last = f"AI quá thời gian {int(self.timeout)} giây"
-                if attempt == 0:
-                    continue
-                raise AIError(last) from exc
+                raise AIError(f"AI quá thời gian {int(self.timeout)} giây") from exc
         raise AIError(last)
 
 

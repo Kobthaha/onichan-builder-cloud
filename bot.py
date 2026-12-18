@@ -20,6 +20,8 @@ from pathlib import Path
 import aiohttp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -50,14 +52,16 @@ from remote_store import RemoteStore, RemoteStoreError, dispatch_workflow
 
 log = logging.getLogger("ipa-bot")
 
-TELEGRAM_UPLOAD_CAP = 48 * 1024 * 1024
-ZIP_DOWNLOAD_CAP = 20 * 1024 * 1024
-ZIP_UNPACKED_CAP = 60 * 1024 * 1024
+TELEGRAM_UPLOAD_CAP = 1900 * 1024 * 1024
+ZIP_DOWNLOAD_CAP = 90 * 1024 * 1024
+ZIP_UNPACKED_CAP = 400 * 1024 * 1024
 ZIP_MAX_FILES = 4000
-DOWNLOAD_TOTAL_TIMEOUT = 240
-DOWNLOAD_SOCK_TIMEOUT = 45
+DOWNLOAD_TOTAL_TIMEOUT = 600
+DOWNLOAD_SOCK_TIMEOUT = 60
 DOWNLOAD_ATTEMPTS = 3
-DOWNLOAD_CHUNK = 64 * 1024
+DOWNLOAD_CHUNK = 256 * 1024
+FILE_LOOKUP_TIMEOUT = 600
+UPLOAD_REQUEST_TIMEOUT = 600
 DEFAULT_INPUTS: dict[str, str] = {}
 ANDROID_GRADLE_FILES = ("settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts")
 BASE_DIR = Path(__file__).resolve().parent
@@ -222,16 +226,25 @@ def run_kind(run: dict) -> str:
     return "APK" if "apk" in marker else "IPA"
 
 
+def package_ext(kind: str) -> str:
+    if kind == "APK":
+        return ".apk"
+    if kind == "TIPA":
+        return ".tipa"
+    return ".ipa"
+
+
 def render_run(
     run: dict,
     estimate: float | None = None,
+    kind: str | None = None,
 ) -> str:
     number = run.get("run_number") or run.get("id")
     status = run.get("status") or ""
     created = parse_time(run.get("created_at"))
     now = datetime.now(timezone.utc)
     lines = [
-        f"🔢 Lần chạy #{number} • Build {run_kind(run)}",
+        f"🔢 Lần chạy #{number} • Build {kind or run_kind(run)}",
         f"📌 Trạng thái: {state_label(run)}",
     ]
 
@@ -305,7 +318,9 @@ def collect_project(blob: bytes) -> tuple[str, dict[str, bytes]]:
             data = archive.read(info)
             total += len(data)
             if total > ZIP_UNPACKED_CAP:
-                raise ValueError("project sau giải nén vượt 60 MB")
+                raise ValueError(
+                    f"project sau giải nén vượt {ZIP_UNPACKED_CAP // 1048576} MB"
+                )
             files["/".join(parts)] = data
     has_ios = any(
         ".xcodeproj/" in p or ".xcworkspace/" in p or p.endswith("Package.swift") for p in files
@@ -345,13 +360,13 @@ def project_summary(files: dict[str, bytes], kind: str) -> str:
 
 
 def project_label(kind: str) -> str:
-    return "APK" if kind == "android" else "IPA"
+    return "APK" if kind == "android" else "IPA / TIPA"
 
 
-def workflow_for(cfg: Config, kind: str) -> tuple[str, str, float]:
+def workflow_for(cfg: Config, kind: str, tipa: bool = False) -> tuple[str, str, float]:
     if kind == "android":
         return "APK", cfg.apk_workflow, cfg.apk_eta_fallback
-    return "IPA", cfg.upload_workflow, cfg.eta_fallback
+    return ("TIPA" if tipa else "IPA"), cfg.upload_workflow, cfg.eta_fallback
 
 
 ANALYSIS_PROMPT = """Đọc source dưới đây để chuẩn bị build {label}.
@@ -467,7 +482,7 @@ def project_list_keyboard(projects: list[dict]) -> InlineKeyboardMarkup:
         name = str(meta.get("name") or "project").strip() or "project"
         if len(name) > 26:
             name = name[:25] + "…"
-        kind = "APK" if meta.get("kind") == "android" else "IPA"
+        kind = "APK" if meta.get("kind") == "android" else "IPA/TIPA"
         label = f"{icon} {name} • {kind} • {int(meta.get('files') or 0)} file"
         rows.append(
             [
@@ -502,9 +517,16 @@ def confirm_clean_keyboard(pid: str) -> InlineKeyboardMarkup:
 
 
 def project_keyboard(pending: PendingProject, ai_ready: bool) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(text="🚀 Bắt đầu build", callback_data=f"p:build:{pending.sid}")],
-    ]
+    if pending.kind == "android":
+        build_row = [
+            InlineKeyboardButton(text="🚀 Build APK", callback_data=f"p:build:{pending.sid}")
+        ]
+    else:
+        build_row = [
+            InlineKeyboardButton(text="🚀 Build IPA", callback_data=f"p:build:{pending.sid}"),
+            InlineKeyboardButton(text="🧩 Build TIPA", callback_data=f"p:tipa:{pending.sid}"),
+        ]
+    rows = [build_row]
     if ai_ready:
         rows.append(
             [InlineKeyboardButton(text="✏️ Chỉnh sửa source", callback_data=f"p:edit:{pending.sid}")]
@@ -649,11 +671,15 @@ def load_saved(chat_id: int, pid: str) -> PendingProject | None:
                 if len(files) >= ZIP_MAX_FILES:
                     raise ValueError("quá nhiều file trong bản lưu")
                 if total + info.file_size > ZIP_UNPACKED_CAP:
-                    raise ValueError("source lưu vượt 60 MB")
+                    raise ValueError(
+                        f"source lưu vượt {ZIP_UNPACKED_CAP // 1048576} MB"
+                    )
                 data = z.read(info)
                 total += len(data)
                 if total > ZIP_UNPACKED_CAP:
-                    raise ValueError("source lưu vượt 60 MB")
+                    raise ValueError(
+                        f"source lưu vượt {ZIP_UNPACKED_CAP // 1048576} MB"
+                    )
                 files[path] = data
     except (OSError, zipfile.BadZipFile, ValueError):
         log.exception("saved project %s/%s unreadable", chat_id, pid)
@@ -1030,7 +1056,12 @@ async def deliver(
         )
         return
 
-    artifact = max(artifacts, key=lambda a: a.get("size_in_bytes") or 0)
+    prefix = {"TIPA": "tipa-", "IPA": "ipa-", "APK": "apk-"}.get(kind, "")
+    matching = [
+        a for a in artifacts
+        if prefix and str(a.get("name") or "").startswith(prefix)
+    ]
+    artifact = max(matching or artifacts, key=lambda a: a.get("size_in_bytes") or 0)
     size = int(artifact.get("size_in_bytes") or 0)
     cap = min(TELEGRAM_UPLOAD_CAP, int(cfg.max_download_mb * 1024 * 1024))
     if size > cap:
@@ -1042,7 +1073,7 @@ async def deliver(
         return
 
     await bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
-    ext = ".apk" if kind == "APK" else ".ipa"
+    ext = package_ext(kind)
     try:
         blob = await gh.download(int(artifact["id"]))
         name, payload = extract_package(blob, ext)
@@ -1063,6 +1094,7 @@ async def deliver(
                 f"📦 {kind} • {name} ({len(payload) / 1048576:.1f} MB)\n"
                 f"🔢 Lần chạy #{number}"
             ),
+            request_timeout=UPLOAD_REQUEST_TIMEOUT,
         )
     except Exception as exc:  # noqa: BLE001 - Telegram rejection must still report
         log.exception("send_document failed for run %s", number)
@@ -1081,7 +1113,7 @@ async def watch_run(
     build: ActiveBuild,
 ) -> None:
     branch, workflow, label = build.branch, build.workflow, build.kind
-    ext = ".apk" if label == "APK" else ".ipa"
+    ext = package_ext(label)
     try:
         try:
             run = await await_new_run(cfg, gh, branch, build.baseline, build)
@@ -1134,7 +1166,7 @@ async def watch_run(
                 )
                 await bot.send_message(chat_id, f"🔢 Lần chạy #{number}{extra}")
 
-            text = render_run(run, estimate)
+            text = render_run(run, estimate, label)
             if text != last_text:
                 await safe_edit(bot, chat_id, message_id, text)
                 last_text = text
@@ -1212,8 +1244,9 @@ async def start_zip_build_files(
     zip_name: str,
     kind: str,
     files: dict[str, bytes],
+    tipa: bool = False,
 ) -> None:
-    label, workflow_name, eta_fallback = workflow_for(cfg, kind)
+    label, workflow_name, eta_fallback = workflow_for(cfg, kind, tipa)
     files = dict(files)
     try:
         workflow_yaml = (WORKFLOWS_DIR / workflow_name).read_bytes()
@@ -1363,21 +1396,22 @@ HELP_TEXT = (
     "1️⃣ <b>Build repo có sẵn</b> — bấm «🔨 Build repo» để build project có sẵn của bot.\n"
     "   Gõ <code>/build ten-nhanh</code> để build nhánh khác.\n\n"
     "2️⃣ <b>Build từ file zip</b> — bấm «📁 Gửi file .zip» rồi đính kèm một file .zip:\n"
-    "   • Project Xcode (<code>.xcodeproj</code>, <code>.xcworkspace</code>, <code>Package.swift</code>) → trả về <code>.ipa</code>.\n"
+    "   • Project Xcode (<code>.xcodeproj</code>, <code>.xcworkspace</code>, <code>Package.swift</code>) → trả về <code>.ipa</code> hoặc <code>.tipa</code> (TrollStore).\n"
     "   • Project Android dùng Gradle (<code>settings.gradle</code>, <code>build.gradle</code>, <code>gradlew</code>) → trả về <code>.apk</code>.\n"
     "   • 🧠 AI đọc source, tóm tắt project và hỏi có muốn sửa gì không trước khi build.\n"
     "     Bấm «✏️ Chỉnh sửa source» rồi nhắn yêu cầu (đổi tên app, bundle id, giao diện, thêm chức năng...).\n"
-    "     AI sửa source, báo file đã đổi; xong bấm «🚀 Bắt đầu build» hoặc «❌ Huỷ».\n"
+    "     AI sửa source, báo file đã đổi; xong bấm «🚀 Build IPA» hoặc «🧩 Build TIPA» (Android: «🚀 Build APK»).\n"
+    "   • TIPA là bản IPA đổi đuôi <code>.tipa</code> để cài trực tiếp bằng TrollStore.\n"
     "   Bot tự nhận diện, đưa code lên máy chủ build, báo tiến độ + giờ dự kiến xong rồi gửi file về chat.\n\n"
     "3️⃣ <b>Dự án đã lưu</b> — mỗi file .zip gửi lên được lưu lại kèm phân tích + chỉnh sửa.\n"
     "   Bấm «📚 Dự án đã lưu» hoặc gõ <code>/projects</code> để xem danh sách.\n"
     "   Bấm tên dự án để mở lại, bấm <b>🧹</b> để dọn (xoá vĩnh viễn, có xác nhận).\n\n"
     "4️⃣ <b>Theo dõi</b> — «📊 Trạng thái» xem lần chạy mới nhất; «❌ Huỷ build» dừng lần đang chạy.\n\n"
     "⚠️ <b>Lưu ý</b>\n"
-    "• File .zip gửi qua Telegram tối đa 20 MB.\n"
-    "• IPA là bản <b>chưa ký</b> — cần tự ký lại (Sideloadly / AltStore / TrollStore) mới cài được.\n"
+    f"• File .zip gửi qua Telegram tối đa {ZIP_DOWNLOAD_CAP // 1048576} MB.\n"
+    "• IPA/TIPA là bản <b>chưa ký</b> — cần tự ký lại (Sideloadly / AltStore / TrollStore) mới cài được.\n"
     "• APK build ở bản <b>debug</b>, ký bằng debug key, cài trực tiếp lên Android.\n"
-    "• IPA build bằng máy macOS (~1–3 phút), APK build bằng máy Linux (~2–5 phút).\n"
+    "• IPA/TIPA build bằng máy macOS (~1–3 phút), APK build bằng máy Linux (~2–5 phút).\n"
 )
 
 
@@ -1387,8 +1421,8 @@ async def cmd_start(message: Message) -> None:
         "👋 <b>Chào bạn! Gửi file .zip vào đây là bot tự đọc source rồi build.</b>\n\n"
         "📁 <b>Bước 1:</b> bấm nút 📎 và gửi file <b>.zip</b> chứa project Xcode hoặc project Android\n"
         "🧠 <b>Bước 2:</b> AI đọc source, tóm tắt project và hỏi có muốn sửa gì trước khi build không\n"
-        "🔨 <b>Bước 3:</b> bấm «🚀 Bắt đầu build» (hoặc sửa trước bằng «✏️ Chỉnh sửa source»)\n"
-        "⏳ <b>Bước 4:</b> bot báo tiến độ + giờ dự kiến xong rồi gửi file <b>.ipa</b> / <b>.apk</b>\n\n"
+        "🔨 <b>Bước 3:</b> bấm «🚀 Build IPA» / «🧩 Build TIPA» / «🚀 Build APK» (hoặc sửa trước bằng «✏️ Chỉnh sửa source»)\n"
+        "⏳ <b>Bước 4:</b> bot báo tiến độ + giờ dự kiến xong rồi gửi file <b>.ipa</b> / <b>.tipa</b> / <b>.apk</b>\n\n"
         "📚 File gửi lên được lưu vào «📚 Dự án đã lưu» — bấm để mở lại hoặc dọn dự án cũ.\n"
         "Muốn build repo có sẵn thì bấm «🔨 Build repo».",
         reply_markup=main_keyboard(),
@@ -1435,7 +1469,7 @@ async def on_build_button(message: Message, cfg: Config, gh: GitHub, bot: Bot) -
 async def on_zip_button(message: Message) -> None:
     await message.answer(
         "📁 Bấm nút đính kèm (📎), chọn file <b>.zip</b> rồi gửi vào đây.\n"
-        "• Project Xcode (<code>.xcodeproj</code> / <code>.xcworkspace</code>) → bot trả về <code>.ipa</code>.\n"
+        "• Project Xcode (<code>.xcodeproj</code> / <code>.xcworkspace</code>) → bot trả về <code>.ipa</code> hoặc <code>.tipa</code> (TrollStore).\n"
         "• Project Android (<code>settings.gradle</code> / <code>build.gradle</code>) → bot trả về <code>.apk</code>.\n"
         "🧠 AI sẽ đọc source, báo thông tin chi tiết và hỏi có cần chỉnh sửa gì trước khi build không."
     )
@@ -1500,7 +1534,10 @@ async def cmd_status(
             continue
         seen.add(run_id_key)
         label = "📁 Build từ file .zip" if client.repo == cfg.upload_repo else "🔨 Build repo có sẵn"
-        blocks.append(f"{label}\n{render_run(run, None)}")
+        kind_hint = None
+        if tracked is not None and int(tracked.get("run_id") or 0) == run_id_key:
+            kind_hint = str(tracked.get("kind") or "") or None
+        blocks.append(f"{label}\n{render_run(run, None, kind_hint)}")
     await message.answer("\n\n".join(blocks))
 
 
@@ -1557,48 +1594,86 @@ async def download_document(
     chat_id: int,
     message_id: int,
 ) -> bytes:
-    """Download a Telegram document with explicit timeouts, retries and progress."""
+    """Download a Telegram document with explicit timeouts, retries and progress.
+
+    A local Bot API server (--local) hands back an absolute path on this host;
+    read it directly. Otherwise stream from the API file URL.
+    """
     file_id = getattr(doc, "file_id", "")
     declared = int(getattr(doc, "file_size", 0) or 0)
+    cap_mb = ZIP_DOWNLOAD_CAP // 1048576
     last_error = ""
     for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
         buf = io.BytesIO()
         last_update = 0.0
         try:
-            file = await bot.get_file(file_id)
+            file = await bot.get_file(file_id, request_timeout=FILE_LOOKUP_TIMEOUT)
             if not file.file_path:
                 raise DownloadError("Telegram không trả đường dẫn file")
-            url = f"https://api.telegram.org/file/bot{bot.token}/{file.file_path}"
-            timeout = aiohttp.ClientTimeout(
-                total=DOWNLOAD_TOTAL_TIMEOUT,
-                sock_connect=20,
-                sock_read=DOWNLOAD_SOCK_TIMEOUT,
-            )
-            async with http.get(url, timeout=timeout) as resp:
-                if resp.status in (429, 500, 502, 503, 504):
-                    raise aiohttp.ClientError(f"Telegram HTTP {resp.status}")
-                if resp.status != 200:
-                    raise DownloadError(f"Telegram trả HTTP {resp.status}")
-                total = int(resp.headers.get("Content-Length") or declared or 0)
-                async for chunk in resp.content.iter_chunked(DOWNLOAD_CHUNK):
-                    if not chunk:
-                        continue
-                    buf.write(chunk)
-                    got = buf.tell()
-                    if got > ZIP_DOWNLOAD_CAP:
-                        raise DownloadError("file vượt giới hạn 20 MB của bot")
-                    now = time.monotonic()
-                    if now - last_update >= 1.5:
-                        last_update = now
-                        if total > 0:
-                            pct = min(got * 100 // total, 100)
+            api = getattr(getattr(bot, "session", None), "api", None)
+            local_path: Path | None = None
+            if getattr(api, "is_local", False):
+                mapped = api.wrap_local_file.to_local(file.file_path)
+                candidate = Path(mapped)
+                if candidate.is_file():
+                    local_path = candidate
+            total = 0
+            if local_path is not None:
+                total = local_path.stat().st_size
+                if total > ZIP_DOWNLOAD_CAP:
+                    raise DownloadError(f"file vượt giới hạn {cap_mb} MB của bot")
+                with local_path.open("rb") as fh:
+                    while True:
+                        chunk = await asyncio.to_thread(fh.read, DOWNLOAD_CHUNK)
+                        if not chunk:
+                            break
+                        buf.write(chunk)
+                        got = buf.tell()
+                        if got > ZIP_DOWNLOAD_CAP:
+                            raise DownloadError(f"file vượt giới hạn {cap_mb} MB của bot")
+                        now = time.monotonic()
+                        if now - last_update >= 1.5:
+                            last_update = now
+                            pct = min(got * 100 // total, 100) if total > 0 else 0
                             text = (
-                                f"⬇️ Đang tải file từ Telegram... "
-                                f"{got / 1048576:.1f}/{total / 1048576:.1f} MB ({pct}%)"
+                                f"⬇️ Đang nhận file... {got / 1048576:.1f}/"
+                                f"{total / 1048576:.1f} MB ({pct}%)"
                             )
-                        else:
-                            text = f"⬇️ Đang tải file từ Telegram... {got / 1048576:.1f} MB"
-                        await safe_edit(bot, chat_id, message_id, text)
+                            await safe_edit(bot, chat_id, message_id, text)
+            else:
+                url = bot.session.api.file_url(bot.token, file.file_path)
+                timeout = aiohttp.ClientTimeout(
+                    total=DOWNLOAD_TOTAL_TIMEOUT,
+                    sock_connect=20,
+                    sock_read=DOWNLOAD_SOCK_TIMEOUT,
+                )
+                async with http.get(url, timeout=timeout) as resp:
+                    if resp.status in (429, 500, 502, 503, 504):
+                        raise aiohttp.ClientError(f"Telegram HTTP {resp.status}")
+                    if resp.status != 200:
+                        raise DownloadError(f"Telegram trả HTTP {resp.status}")
+                    total = int(resp.headers.get("Content-Length") or declared or 0)
+                    if total > ZIP_DOWNLOAD_CAP:
+                        raise DownloadError(f"file vượt giới hạn {cap_mb} MB của bot")
+                    async for chunk in resp.content.iter_chunked(DOWNLOAD_CHUNK):
+                        if not chunk:
+                            continue
+                        buf.write(chunk)
+                        got = buf.tell()
+                        if got > ZIP_DOWNLOAD_CAP:
+                            raise DownloadError(f"file vượt giới hạn {cap_mb} MB của bot")
+                        now = time.monotonic()
+                        if now - last_update >= 1.5:
+                            last_update = now
+                            if total > 0:
+                                pct = min(got * 100 // total, 100)
+                                text = (
+                                    f"⬇️ Đang tải file từ Telegram... "
+                                    f"{got / 1048576:.1f}/{total / 1048576:.1f} MB ({pct}%)"
+                                )
+                            else:
+                                text = f"⬇️ Đang tải file từ Telegram... {got / 1048576:.1f} MB"
+                            await safe_edit(bot, chat_id, message_id, text)
             data = buf.getvalue()
             if not data:
                 raise DownloadError("file tải về rỗng")
@@ -1661,7 +1736,8 @@ async def on_document(
     size = int(doc.file_size or 0)
     if size > ZIP_DOWNLOAD_CAP:
         await message.answer(
-            f"⚠️ File {zip_name} nặng {size / 1048576:.1f} MB — Telegram chỉ cho bot tải file tối đa 20 MB.\n"
+            f"⚠️ File {zip_name} nặng {size / 1048576:.1f} MB — vượt giới hạn "
+            f"{ZIP_DOWNLOAD_CAP // 1048576} MB của bot.\n"
             "Hãy xoá bớt thư mục build/Pods/.git/node_modules rồi nén lại."
         )
         return
@@ -1718,7 +1794,10 @@ async def on_project_callback(
         pending = loaded
     message_id = cb.message.message_id if cb.message is not None else None
 
-    if action == "build":
+    if action in ("build", "tipa"):
+        if action == "tipa" and pending.kind == "android":
+            await cb.answer("TIPA chỉ dùng cho project iOS.", show_alert=True)
+            return
         if ghu is None or not cfg.upload_repo:
             await cb.answer("Chưa cấu hình repo nhận file.", show_alert=True)
             return
@@ -1726,7 +1805,7 @@ async def on_project_callback(
         if running is not None and running.running():
             await cb.answer("Đang có build chạy rồi.", show_alert=True)
             return
-        await cb.answer("Bắt đầu build...")
+        await cb.answer("Bắt đầu build TIPA..." if action == "tipa" else "Bắt đầu build...")
         PENDING.pop(chat_id, None)
         pending.awaiting_edit = False
         if message_id is None:
@@ -1738,6 +1817,7 @@ async def on_project_callback(
         await start_zip_build_files(
             bot, cfg, ghu, chat_id, message_id,
             pending.zip_name, pending.kind, pending.files,
+            tipa=action == "tipa",
         )
         return
 
@@ -1850,7 +1930,7 @@ async def on_projects_callback(
             return
         await cb.answer()
         name = html.escape(str(meta.get("name") or "project"))
-        kind = "APK" if meta.get("kind") == "android" else "IPA"
+        kind = "APK" if meta.get("kind") == "android" else "IPA/TIPA"
         text = (
             "🧹 <b>Dọn dự án này?</b>\n\n"
             f"📦 <b>{name}</b> • {kind} • {int(meta.get('files') or 0)} file\n"
@@ -1944,7 +2024,23 @@ async def main() -> None:
             raise SystemExit(f"github access failed: {clean(exc)}") from exc
         log.info("repo %s reachable, default branch %s", cfg.repo, repo.get("default_branch"))
 
-        bot = Bot(cfg.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+        telegram_session: AiohttpSession | None = None
+        if cfg.telegram_api_base:
+            log.info(
+                "using Telegram Bot API server %s (local=%s)",
+                cfg.telegram_api_base,
+                cfg.telegram_api_local,
+            )
+            telegram_session = AiohttpSession(
+                api=TelegramAPIServer.from_base(
+                    cfg.telegram_api_base, is_local=cfg.telegram_api_local
+                )
+            )
+        bot = Bot(
+            cfg.bot_token,
+            default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+            session=telegram_session,
+        )
         dp = Dispatcher()
         dp["cfg"] = cfg
         dp["gh"] = gh

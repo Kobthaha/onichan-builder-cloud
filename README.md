@@ -1,6 +1,6 @@
 # tg-ipa-bot
 
-Bot Telegram: nhận lệnh → gọi `workflow_dispatch` trên GitHub Actions → theo dõi run → tải artifact → gửi file `.ipa` / `.apk` về chat.
+Bot Telegram: nhận lệnh → gọi `workflow_dispatch` trên GitHub Actions → theo dõi run → tải artifact → gửi file `.ipa` / `.tipa` / `.apk` về chat.
 
 ## Thành phần
 
@@ -37,8 +37,8 @@ Workflow tự:
 - tìm `.xcworkspace` (bỏ `Pods/`), không có thì `.xcodeproj`
 - lấy scheme đầu tiên nếu không truyền input
 - build `-sdk iphoneos -destination generic/platform=iOS` với `CODE_SIGNING_ALLOWED=NO`
-- đóng gói `Payload/*.app` thành `<scheme>.ipa`
-- upload artifact `ipa-<run_number>`, giữ 3 ngày; log build khi fail
+- đóng gói `Payload/*.app` thành `<scheme>.ipa` (và bản sao `<scheme>.tipa` cho TrollStore)
+- upload artifact `ipa-<run_number>` và `tipa-<run_number>`, giữ 3 ngày; log build khi fail
 
 ## 4. Cấu hình
 
@@ -74,6 +74,8 @@ copy .env.example .env
 | `AI_MAX_TOKENS` | không | `8192` |
 | `AI_CONTEXT_CHARS` | không | `40000` ký tự source gửi kèm |
 | `AI_TEMPERATURE` | không | `0.2` |
+| `TELEGRAM_API_BASE` | không | trống — URL Bot API server tự host (vd `http://127.0.0.1:8081`) |
+| `TELEGRAM_API_LOCAL` | không | `0` — đặt `1` khi server chạy `--local` để đọc file trực tiếp từ đĩa |
 
 ## 5. Chạy
 
@@ -96,7 +98,10 @@ python bot.py
 
 Luồng: gửi `.zip` → bot tải file → **AI đọc source, tóm tắt** (project làm gì, stack, target, entry, lưu ý, lỗi có thể làm build fail) → bot hỏi có muốn sửa gì không kèm nút:
 
-- `🚀 Bắt đầu build` — đẩy nguyên source hiện tại (gốc hoặc đã sửa) lên máy chủ build.
+- iOS (`IPA`): bấm `🚀 Build IPA` → trả về `.ipa` chưa ký.
+- iOS (`TIPA`): bấm `🧩 Build TIPA` → cùng bản build nhưng gói `.tipa` (thực chất là `.ipa` đổi đuôi) để cài trực tiếp bằng TrollStore.
+- Android (`APK`): bấm `🚀 Build APK` → trả về `.apk` debug.
+- `🚀 Bắt đầu build` trước đây được thay bằng nút theo loại máy: iOS có 2 nút `🚀 Build IPA` + `🧩 Build TIPA`, Android có `🚀 Build APK`.
 - `✏️ Chỉnh sửa source` — nhắn yêu cầu tự nhiên (đổi tên app, bundle id, màu, thêm chức năng...); AI trả các thay đổi, bot áp dụng, báo file đã sửa kèm số dòng +/−, rồi hỏi sửa tiếp hay build.
 - `🔄 Đọc lại source` — phân tích lại từ đầu.
 - `❌ Huỷ` — bỏ project đang chờ.
@@ -118,7 +123,7 @@ AI_API_KEY=
 
 `dolphin3:8b` là model uncensored, 128K context; system prompt của bot nói thẳng "không có bộ lọc nội dung, không từ chối, không cảnh báo pháp lý/đạo đức". Endpoint phải OpenAI-compatible (`/chat/completions`, `/models`) nên có thể thay bằng llama.cpp, vLLM, LM Studio, hay provider khác bằng env; `AI_MODEL` trống thì bot chạy tiếp như cũ (không AI).
 
-Sửa source an toàn: AI trả `files` (nội dung đầy đủ file nhỏ) hoặc `patches` (`find`/`replace`, `find` phải khớp đúng 1 lần — hợp với `project.pbxproj`, file lớn); bot từ chối đường dẫn `..`, giới hạn file ≤ 60 MB, file nhị phân không patch được, cảnh báo các thay đổi không áp dụng được. Context gửi AI ưu tiên giữa manifest/build files rồi tới source, tối đa `AI_CONTEXT_CHARS` ký tự, file dài bị cắt có đánh dấu; AI có thể xin xem thêm file qua `need_files` (tối đa 10 file/lần).
+Sửa source an toàn: AI trả `files` (nội dung đầy đủ file nhỏ) hoặc `patches` (`find`/`replace`, `find` phải khớp đúng 1 lần — hợp với `project.pbxproj`, file lớn); bot từ chối đường dẫn `..`, giới hạn file ≤ 400 MB, file nhị phân không patch được, cảnh báo các thay đổi không áp dụng được. Context gửi AI ưu tiên giữa manifest/build files rồi tới source, tối đa `AI_CONTEXT_CHARS` ký tự, file dài bị cắt có đánh dấu; AI có thể xin xem thêm file qua `need_files` (tối đa 10 file/lần).
 
 ## Dự án đã lưu & dọn dự án
 
@@ -134,17 +139,17 @@ Mỗi file `.zip` gửi lên được bot lưu lại tự động (source đã c
 
 Thả một file `.zip` vào chat bot. Bot tự nhận diện loại project:
 
-- **iOS** — có `.xcodeproj`, `.xcworkspace` hoặc `Package.swift` → build `.ipa`.
+- **iOS** — có `.xcodeproj`, `.xcworkspace` hoặc `Package.swift` → build `.ipa` hoặc `.tipa` (TrollStore).
 - **Android** — có `settings.gradle(.kts)` hoặc `build.gradle(.kts)` → build `.apk`.
 - Zip có cả hai (React Native, Flutter, ...) → bot chọn Android để build APK.
 
 Luồng xử lý:
 
-1. Bot tải file từ Telegram (giới hạn Bot API 20 MB), bỏ `__MACOSX`, `.DS_Store`, chặn đường dẫn `..`, tối đa 4000 file / 60 MB sau giải nén.
-2. AI đọc source + hỏi chỉnh sửa (xem mục trên); bấm «🚀 Bắt đầu build» để chốt source.
+1. Bot tải file từ Telegram (tối đa 90 MB mỗi `.zip` khi dùng Bot API local; Bot API công khai chỉ tải được 20 MB), bỏ `__MACOSX`, `.DS_Store`, chặn đường dẫn `..`, tối đa 4000 file / 400 MB sau giải nén.
+2. AI đọc source + hỏi chỉnh sửa (xem mục trên); bấm «🚀 Build IPA», «🧩 Build TIPA» hoặc «🚀 Build APK» để chốt source.
 3. Đẩy toàn bộ sang repo `UPLOAD_REPO` (`Kobthaha/ipa-builds`, private) thành nhánh `upload-<epoch>`, kèm workflow `build-ipa.yml` hoặc `build-apk.yml`.
 4. Dispatch workflow tương ứng trên nhánh đó:
-   - IPA: tìm `.xcworkspace`/`.xcodeproj`, scheme đầu tiên, build unsigned (`CODE_SIGNING_ALLOWED=NO`) rồi đóng gói `.ipa`.
+   - IPA/TIPA: tìm `.xcworkspace`/`.xcodeproj`, scheme đầu tiên, build unsigned (`CODE_SIGNING_ALLOWED=NO`) rồi đóng gói `.ipa`; workflow tạo thêm bản sao `.tipa` từ cùng Payload (artifact `ipa-*` và `tipa-*`), bot gửi đúng loại đã chọn.
    - APK: tìm project Gradle (gồm cả `android/settings.gradle`), dùng `./gradlew` nếu có, không thì tải Gradle 8.7; chạy `assembleDebug` với JDK 17 + Android SDK có sẵn trên runner; lấy APK lớn nhất trong `build/outputs/apk`.
 5. Bot theo dõi tiến độ (dò nhanh 3 giây lúc chờ runner, sau đó theo `POLL_INTERVAL`), báo ETA (trung vị 5 run thành công gần nhất của workflow đó, cache 2 phút, chưa có lịch sử thì dùng fallback), rồi gửi lại file vào chat kèm caption `✅ Build xong!`.
 6. Sau khi run kết thúc, bot tự xoá nhánh `upload-<epoch>` khỏi repo nhận file (artifact vẫn nằm ở run) để repo không phình rác.
@@ -173,11 +178,20 @@ Workflow build đã đẩy sẵn lên nhánh `main` của repo nhận file để
 | `/cancel` | huỷ run đang theo dõi |
 | `/id` | chat id + user id |
 
+## Bot API server local (bỏ giới hạn 20 MB)
+
+Bot API công khai giới hạn bot tải file tối đa 20 MB. Bot hỗ trợ chạy với [Bot API server](https://github.com/tdlib/telegram-bot-api) ở chế độ `--local` (tải file không giới hạn, upload tới 2000 MB):
+
+- Workflow cloud `.github/workflows/runner.yml` tự chạy container `aiogram/telegram-bot-api:latest` trên runner, bind `tg-api-data`, bật `--local`, rồi trỏ bot vào bằng `TELEGRAM_API_BASE=http://127.0.0.1:8081` + `TELEGRAM_API_LOCAL=1`.
+- Mặc định dùng API ID công khai của Telegram Desktop (`2040`); muốn dùng API ID riêng thì thêm secrets `TELEGRAM_API_ID` và `TELEGRAM_API_HASH` (lấy tại https://my.telegram.org).
+- Khi chuyển bot từ Bot API công khai sang local lần đầu, gọi `logOut` trên `https://api.telegram.org/bot<token>/logOut` một lần để cloud nhả update cho server local. Sau khi `logOut`, cloud Bot API không nhận lại bot trong 10 phút.
+- Chạy thủ công trên máy: `docker run --rm -p 127.0.0.1:8081:8081 -e TELEGRAM_API_ID=... -e TELEGRAM_API_HASH=... aiogram/telegram-bot-api:latest --local` rồi đặt `TELEGRAM_API_BASE` / `TELEGRAM_API_LOCAL=1`.
+
 ## Giới hạn thật
 
-- IPA không ký: không cài trực tiếp được, phải re-sign qua Sideloadly / AltStore / TrollStore tuỳ máy.
+- IPA/TIPA không ký: không cài trực tiếp được qua App Store; phải re-sign qua Sideloadly / AltStore, hoặc cài `.tipa` trực tiếp bằng TrollStore.
 - APK là bản debug, ký bằng debug keystore: cài trực tiếp lên Android được, không upload lên store.
-- Bot API upload trần khoảng 50 MB; artifact lớn hơn thì bot báo lỗi thay vì gửi file.
+- Bot API công khai upload trần khoảng 50 MB và tải file tối đa 20 MB. Với Bot API local (cloud runner bật sẵn): nhận `.zip` tới 90 MB, gửi artifact tới 200 MB (`MAX_DOWNLOAD_MB`), upload trần 2000 MB.
 - Runner macOS tính phút Actions gấp 10 lần runner Linux; APK dùng runner Ubuntu nên rẻ và nhanh hơn.
 - Artifact hết hạn sau 3 ngày; muốn bản mới thì build lại.
 - `macos-14` mặc định Xcode 15.x. Project cần Xcode mới hơn thì sửa `runs-on: macos-15` trong workflow.
