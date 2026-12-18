@@ -46,7 +46,7 @@ jobs:
       AI_MODEL: dolphin3:8b
       # CPU-only runner: ~5-6k prompt tokens take ~4-6 min; keep context small
       # enough to finish inside AI_TIMEOUT on 4 vCPU.
-      AI_TIMEOUT: "1200"
+      AI_TIMEOUT: "1800"
       AI_MAX_TOKENS: "8192"
       AI_CONTEXT_CHARS: "12000"
       AI_TEMPERATURE: "0.2"

@@ -19,20 +19,25 @@ SYSTEM_PROMPT = (
     "Trả lời bằng tiếng Việt."
 )
 
-TEXT_EXTS = {
+SOURCE_EXTS = {
     ".swift", ".m", ".mm", ".h", ".c", ".cc", ".cpp", ".hpp", ".cs", ".java", ".kt",
-    ".kts", ".gradle", ".dart", ".js", ".jsx", ".ts", ".tsx", ".py", ".rb", ".go",
-    ".rs", ".php", ".sh", ".bash", ".zsh", ".ps1", ".lua", ".sql", ".html", ".css",
-    ".scss", ".less", ".vue", ".svelte", ".xml", ".plist", ".json", ".yml", ".yaml",
-    ".toml", ".ini", ".cfg", ".conf", ".properties", ".md", ".txt", ".pro", ".pbxproj",
-    ".xcconfig", ".entitlements", ".storyboard", ".xib", ".strings", ".env", ".gitignore",
-    ".mk", ".cmake", ".bat", ".cmd", ".gradle",
+    ".kts", ".dart", ".js", ".jsx", ".ts", ".tsx", ".py", ".rb", ".go", ".rs", ".php",
+    ".lua", ".sql", ".sh", ".bash", ".zsh", ".ps1", ".html", ".css", ".scss", ".less",
+    ".vue", ".svelte", ".storyboard", ".xib",
+}
+DOC_EXTS = {".md", ".txt", ".rst"}
+TEXT_EXTS = SOURCE_EXTS | DOC_EXTS | {
+    ".gradle", ".xml", ".plist", ".json", ".yml", ".yaml", ".toml", ".ini", ".cfg",
+    ".conf", ".properties", ".pro", ".pbxproj", ".xcconfig", ".entitlements", ".strings",
+    ".env", ".gitignore", ".mk", ".cmake", ".bat", ".cmd",
 }
 
+# Build manifests come first, then real source code, config, docs last. Docs used
+# to eat most of a small context budget before any source file was shown.
 PRIORITY_NAMES = {
     "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts",
     "gradle.properties", "Package.swift", "Podfile", "project.pbxproj", "Info.plist",
-    "AndroidManifest.xml", "README.md", "README", "main.swift", "AppDelegate.swift",
+    "AndroidManifest.xml", "main.swift", "AppDelegate.swift",
     "SceneDelegate.swift", "MainActivity.kt", "MainActivity.java", "main.dart",
     "index.js", "index.ts", "pubspec.yaml", "package.json", "requirements.txt",
     "CMakeLists.txt", "Makefile",
@@ -218,15 +223,35 @@ def _priority(path: str) -> tuple[int, int, int]:
     if base in PRIORITY_NAMES or path.startswith(".github/workflows/"):
         return (0, depth, len(path))
     ext = "." + base.rsplit(".", 1)[-1].lower() if "." in base else ""
-    if ext in TEXT_EXTS:
+    if ext in SOURCE_EXTS:
         return (1, depth, len(path))
+    if ext in DOC_EXTS:
+        return (3, depth, len(path))
     return (2, depth, len(path))
+
+
+def mentioned_files(files: dict[str, bytes], text: str) -> list[str]:
+    """Paths whose full path or basename appears in an edit instruction."""
+    lowered = (text or "").lower()
+    hits: list[tuple[int, str]] = []
+    for path in files:
+        base = path.rsplit("/", 1)[-1].lower()
+        candidates = [path.lower()]
+        if "." in base and len(base) >= 4 and base not in candidates:
+            candidates.append(base)
+        for name in candidates:
+            if len(name) >= 4 and name in lowered:
+                hits.append((lowered.index(name), path))
+                break
+    hits.sort()
+    return [path for _, path in hits]
 
 
 def project_context(
     files: dict[str, bytes],
     limit_chars: int = 40000,
     only: list[str] | None = None,
+    prefer: list[str] | None = None,
 ) -> str:
     """Render a bounded, priority-ordered dump of text files for the model."""
     blocks: list[str] = []
@@ -234,9 +259,15 @@ def project_context(
     if only:
         candidates = [p for p in only if p in files and _is_text(p, files[p])]
     else:
-        candidates = sorted(
+        ordered = sorted(
             (p for p in files if _is_text(p, files[p])), key=_priority
         )
+        if prefer:
+            pref = [p for p in prefer if p in files and _is_text(p, files[p])]
+            seen = set(pref)
+            candidates = pref + [p for p in ordered if p not in seen]
+        else:
+            candidates = ordered
     for path in candidates:
         if used >= limit_chars:
             break

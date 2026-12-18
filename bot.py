@@ -36,7 +36,14 @@ from aiogram.types import (
 )
 from dotenv import load_dotenv
 
-from ai import AI, AIError, chat_json, project_context, project_tree
+from ai import (
+    AI,
+    AIError,
+    chat_json,
+    mentioned_files,
+    project_context,
+    project_tree,
+)
 from config import Config
 from github_api import GitHub, GitHubError
 from remote_store import RemoteStore, RemoteStoreError, dispatch_workflow
@@ -915,11 +922,14 @@ def _merge_fix(data: dict, fix: dict, paths: set[str]) -> dict:
 async def edit_project(
     cfg: Config, ai: AI, pending: PendingProject, instruction: str
 ) -> dict:
+    mentioned = mentioned_files(pending.files, instruction)
     prompt = EDIT_PROMPT.format(
         label=project_label(pending.kind),
         instruction=instruction.strip(),
         tree=project_tree(pending.files),
-        context=project_context(pending.files, cfg.ai_context_chars),
+        context=project_context(
+            pending.files, cfg.ai_context_chars, prefer=mentioned
+        ),
     )
     data = await chat_json(ai, prompt)
     need = data.get("need_files") or []
