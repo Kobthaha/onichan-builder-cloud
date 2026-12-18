@@ -56,6 +56,7 @@ jobs:
       BOT_LIFETIME_SECONDS: ${{ github.event.inputs.lifetime_seconds || '18600' }}
       SHUTDOWN_GRACE_SECONDS: "1200"
       OLLAMA_HOST: 127.0.0.1:11434
+      OLLAMA_MODELS: /home/runner/.ollama/models
       OLLAMA_KEEP_ALIVE: 30m
       OLLAMA_CONTEXT_LENGTH: "32768"
       OLLAMA_NUM_PARALLEL: "1"
@@ -72,14 +73,6 @@ jobs:
       - name: Install Python dependencies
         run: python -m pip install -r requirements.txt
 
-      - name: Cache Ollama models
-        uses: actions/cache@v4
-        with:
-          path: ~/.ollama/models
-          key: ollama-${{ runner.os }}-dolphin3-8b-v1
-          restore-keys: |
-            ollama-${{ runner.os }}-
-
       - name: Install Ollama
         run: |
           set -euo pipefail
@@ -91,6 +84,18 @@ jobs:
         run: |
           set -euo pipefail
           df -h / /tmp || true
+          # install.sh starts a systemd service under the `ollama` user, which
+          # does not inherit OLLAMA_CONTEXT_LENGTH/OLLAMA_MODELS from this job.
+          # Stop it and run our own server as the runner user so the env applies.
+          sudo systemctl stop ollama 2>/dev/null || true
+          sudo systemctl disable ollama 2>/dev/null || true
+          sudo fuser -k 11434/tcp 2>/dev/null || true
+          for i in $(seq 1 20); do
+            if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
           ollama serve > ollama-server.log 2>&1 &
           OLLAMA_PID=$!
           cleanup() {
@@ -99,13 +104,13 @@ jobs:
           }
           trap cleanup EXIT
           for i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-              break
-            fi
             if ! kill -0 "$OLLAMA_PID" 2>/dev/null; then
               echo "ollama server exited early" >&2
               cat ollama-server.log >&2
               exit 1
+            fi
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+              break
             fi
             sleep 1
           done
