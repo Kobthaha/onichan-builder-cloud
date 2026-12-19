@@ -910,6 +910,49 @@ def confirm_clean_keyboard(pid: str) -> InlineKeyboardMarkup:
     )
 
 
+def choice_keyboard(pending: PendingProject) -> InlineKeyboardMarkup:
+    """Two paths right after upload: build without reading, or read then build/edit."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if pending.kind == GENERIC_KIND:
+        rows.append(
+            [InlineKeyboardButton(text="🧠 Đọc source", callback_data=f"p:read:{pending.sid}")]
+        )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(text="⚡ Build luôn", callback_data=f"p:quick:{pending.sid}"),
+                InlineKeyboardButton(text="🧠 Đọc source", callback_data=f"p:read:{pending.sid}"),
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="📚 Dự án đã lưu", callback_data="pr:list")])
+    rows.append([InlineKeyboardButton(text="❌ Huỷ", callback_data=f"p:drop:{pending.sid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def quick_build_keyboard(pending: PendingProject) -> InlineKeyboardMarkup:
+    """iOS needs a package choice; this path skips AI reading entirely."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🚀 Build IPA", callback_data=f"p:build:{pending.sid}"),
+                InlineKeyboardButton(text="🧩 Build TIPA", callback_data=f"p:tipa:{pending.sid}"),
+            ],
+            [InlineKeyboardButton(text="🧠 Đọc source", callback_data=f"p:read:{pending.sid}")],
+            [InlineKeyboardButton(text="❌ Huỷ", callback_data=f"p:drop:{pending.sid}")],
+        ]
+    )
+
+
+def render_quick_choice(pending: PendingProject) -> str:
+    return (
+        f"⚡ <b>{html.escape(pending.zip_name)}</b>\n"
+        f"• 📦 {len(pending.files)} file\n"
+        f"• 🏗 Build <b>{project_label(pending.kind)}</b> — bỏ qua đọc source\n"
+        "• 🚀 Bấm «Build IPA» hoặc «🧩 Build TIPA» để chạy ngay.\n"
+        "• 🧠 Muốn AI đọc trước? Bấm «Đọc source»."
+    )
+
+
 def project_keyboard(pending: PendingProject, ai_ready: bool) -> InlineKeyboardMarkup:
     if pending.kind == "android":
         build_row = [
@@ -1377,7 +1420,8 @@ CHAT_SYSTEM_PROMPT = (
     "QUY TRÌNH ĐÚNG CỦA BOT (chỉ dùng đúng các nút này, không bịa thêm):\n"
     "1. Gửi source: bấm 📎 trong khung chat → chọn file → gửi. Hỗ trợ .zip, .rar, .7z, .tar.gz và "
     "file source lẻ (.py, .cs, .cpp, .swift, .txt...). Nút «📁 Gửi file source» chỉ hiện hướng dẫn.\n"
-    "2. Bot tải file, AI đọc source và gửi tin nhắn tóm tắt kèm nút hành động.\n"
+    "2. Bot tải file rồi cho 2 lựa chọn: «⚡ Build luôn» (không đọc source, build ngay) "
+    "hoặc «🧠 Đọc source» (AI đọc, tóm tắt, rồi build hoặc chỉnh sửa).\n"
     "3. Sửa source: bấm «✏️ Chỉnh sửa source» → gõ mô tả thay đổi. Bot tự sửa và báo file đã đổi; "
     "không có nút «Lưu» hay «Chọn file». Gõ /reset để xoá hội thoại.\n"
     "4. Build: bấm «🚀 Build IPA» / «🧩 Build TIPA» (iOS), «🚀 Build APK» (Android) hoặc "
@@ -2222,6 +2266,46 @@ async def start_zip_build_files(
     )
 
 
+async def _begin_zip_build(
+    cb: CallbackQuery,
+    cfg: Config,
+    bot: Bot,
+    ghu: GitHub | None,
+    chat_id: int,
+    message_id: int | None,
+    pending: PendingProject,
+    tipa: bool = False,
+) -> None:
+    """Shared build start for «Build», «Build TIPA» and the «Build luôn» path."""
+    if pending.kind == GENERIC_KIND:
+        await cb.answer("File đơn chưa đủ project để build.", show_alert=True)
+        return
+    if tipa and pending.kind != "ios":
+        await cb.answer("TIPA chỉ dùng cho project iOS.", show_alert=True)
+        return
+    if ghu is None or not cfg.upload_repo:
+        await cb.answer("Chưa cấu hình repo nhận file.", show_alert=True)
+        return
+    running = ACTIVE_BUILDS.get(chat_id)
+    if running is not None and running.running():
+        await cb.answer("Đang có build chạy rồi.", show_alert=True)
+        return
+    await cb.answer("Bắt đầu build TIPA..." if tipa else "Bắt đầu build...")
+    PENDING.pop(chat_id, None)
+    pending.awaiting_edit = False
+    if message_id is None:
+        sent = await bot.send_message(chat_id, "🚀 Bắt đầu build...")
+        message_id = sent.message_id
+    await safe_edit(
+        bot, chat_id, message_id, "🚀 Bắt đầu build...", reply_markup=EMPTY_KEYBOARD
+    )
+    await start_zip_build_files(
+        bot, cfg, ghu, chat_id, message_id,
+        pending.zip_name, pending.kind, pending.files,
+        tipa=tipa,
+    )
+
+
 async def prepare_project(
     bot: Bot,
     cfg: Config,
@@ -2284,33 +2368,19 @@ async def prepare_project(
         )
         return
 
+    if kind == GENERIC_KIND:
+        choose = base + "\n• 🧠 Bấm «Đọc source» để AI xem file."
+    else:
+        choose = (
+            base
+            + "\n\n<b>Chọn cách xử lý:</b>\n"
+            "• ⚡ Build luôn — không đọc source, build ngay.\n"
+            "• 🧠 Đọc source — AI đọc, tóm tắt, rồi build hoặc chỉnh sửa."
+        )
     await safe_edit(
         bot, chat_id, message_id,
-        base + "\n• 🧠 Đang đọc source...",
-        reply_markup=EMPTY_KEYBOARD,
-    )
-    try:
-        await bot.send_chat_action(chat_id, ChatAction.TYPING)
-        data = await analyze_project(cfg, ai, pending)
-    except AIError as exc:
-        log.warning("analysis failed for %s: %s", zip_name, exc)
-        hint = (
-            "• 🔄 Bấm «Đọc lại source» để thử lại."
-            if kind == GENERIC_KIND
-            else "• 🚀 Bấm Build để chạy luôn."
-        )
-        await safe_edit(
-            bot, chat_id, message_id,
-            base + f"\n• ⚠️ AI không đọc được: {clean(exc)}\n{hint}",
-            reply_markup=project_keyboard(pending, True),
-        )
-        return
-    pending.analysis = data
-    await save_pending_async(pending)
-    await safe_edit(
-        bot, chat_id, message_id,
-        render_analysis(pending, data),
-        reply_markup=project_keyboard(pending, True),
+        choose,
+        reply_markup=choice_keyboard(pending),
     )
 
 
@@ -2318,7 +2388,7 @@ HELP_TEXT = (
     "📖 <b>Hướng dẫn nhanh</b>\n\n"
     "<b>1. Build từ file</b>\n"
     "• 📁 Bấm 📎 → gửi file source hoặc file nén (.zip, .rar, .7z, .tar.gz...).\n"
-    "• 🧠 AI đọc source, báo tóm tắt.\n"
+    "• ⚡ Chọn «⚡ Build luôn» (không đọc source) hoặc «🧠 Đọc source» (AI đọc, sửa được).\n"
     "• ✏️ Bấm «Chỉnh sửa source» nếu muốn sửa.\n"
     "• 🚀 Bấm «Build IPA» / «Build TIPA» / «Build APK» / «Build EXE».\n"
     "• 📦 Nhận file hoàn thành kèm tên file gốc, dung lượng, lần chạy.\n\n"
@@ -2348,8 +2418,8 @@ async def cmd_start(message: Message) -> None:
         "👋 <b>Chào bạn! Gửi file source hoặc file nén để build app.</b>\n\n"
         "<b>Các bước:</b>\n"
         "• 📁 Bấm 📎 gửi file (zip, rar, 7z, tar.gz hoặc file source lẻ).\n"
-        "• 🧠 AI đọc source và báo tóm tắt.\n"
-        "• ✏️ Bấm «Chỉnh sửa source» nếu muốn sửa (không bắt buộc).\n"
+        "• ⚡ Chọn «⚡ Build luôn» hoặc «🧠 Đọc source».\n"
+        "• 🧠 Đọc source: AI tóm tắt, sửa được trước khi build.\n"
         "• 🚀 Bấm «Build IPA» / «Build TIPA» / «Build APK» / «Build EXE».\n"
         "• 📦 Bot báo tiến độ rồi gửi file hoàn thành về chat.\n\n"
         "<b>Tiện ích:</b>\n"
@@ -2707,7 +2777,7 @@ async def on_document(
         await safe_edit(
             bot, chat_id, note.message_id,
             f"✅ Đã tải xong <b>{html.escape(zip_name)}</b> ({len(blob) / 1048576:.1f} MB)\n"
-            "• 🧩 Đang xử lý file và kiểm tra source...",
+            "• 🧩 Đang xử lý file...",
             reply_markup=EMPTY_KEYBOARD,
         )
         await prepare_project(
@@ -2750,32 +2820,27 @@ async def on_project_callback(
     message_id = cb.message.message_id if cb.message is not None else None
 
     if action in ("build", "tipa"):
+        await _begin_zip_build(
+            cb, cfg, bot, ghu, chat_id, message_id, pending,
+            tipa=action == "tipa",
+        )
+        return
+
+    if action == "quick":
         if pending.kind == GENERIC_KIND:
             await cb.answer("File đơn chưa đủ project để build.", show_alert=True)
             return
-        if action == "tipa" and pending.kind != "ios":
-            await cb.answer("TIPA chỉ dùng cho project iOS.", show_alert=True)
+        if pending.kind == "ios":
+            await cb.answer()
+            if message_id is not None:
+                await safe_edit(
+                    bot, chat_id, message_id,
+                    render_quick_choice(pending),
+                    reply_markup=quick_build_keyboard(pending),
+                )
             return
-        if ghu is None or not cfg.upload_repo:
-            await cb.answer("Chưa cấu hình repo nhận file.", show_alert=True)
-            return
-        running = ACTIVE_BUILDS.get(chat_id)
-        if running is not None and running.running():
-            await cb.answer("Đang có build chạy rồi.", show_alert=True)
-            return
-        await cb.answer("Bắt đầu build TIPA..." if action == "tipa" else "Bắt đầu build...")
-        PENDING.pop(chat_id, None)
-        pending.awaiting_edit = False
-        if message_id is None:
-            sent = await bot.send_message(chat_id, "🚀 Bắt đầu build...")
-            message_id = sent.message_id
-        await safe_edit(
-            bot, chat_id, message_id, "🚀 Bắt đầu build...", reply_markup=EMPTY_KEYBOARD
-        )
-        await start_zip_build_files(
-            bot, cfg, ghu, chat_id, message_id,
-            pending.zip_name, pending.kind, pending.files,
-            tipa=action == "tipa",
+        await _begin_zip_build(
+            cb, cfg, bot, ghu, chat_id, message_id, pending
         )
         return
 
@@ -2796,12 +2861,13 @@ async def on_project_callback(
         if ai is None:
             await cb.answer("AI chưa cấu hình.", show_alert=True)
             return
-        await cb.answer("Đang đọc lại source...")
+        first_read = pending.analysis is None
+        await cb.answer("Đang đọc source..." if first_read else "Đang đọc lại source...")
         pending.awaiting_edit = False
         if message_id is not None:
             await safe_edit(
                 bot, chat_id, message_id,
-                "🧠 <b>Đang đọc lại source...</b>",
+                "🧠 <b>Đang đọc source...</b>" if first_read else "🧠 <b>Đang đọc lại source...</b>",
                 reply_markup=EMPTY_KEYBOARD,
             )
         try:
