@@ -49,6 +49,9 @@ class Config:
     apk_eta_fallback: float
     exe_workflow: str = "build-exe.yml"
     exe_eta_fallback: float = 300.0
+    # Public host repo that runs the build workflows; empty = run in upload repo.
+    build_repo: str = ""
+    build_branch: str = "main"
     ai_base_url: str = "http://127.0.0.1:11434/v1"
     ai_api_key: str = ""
     ai_model: str = ""
@@ -103,6 +106,8 @@ class Config:
             apk_eta_fallback=float(_optional("APK_ETA_FALLBACK_SECONDS", "240")),
             exe_workflow=_optional("EXE_WORKFLOW", "build-exe.yml"),
             exe_eta_fallback=float(_optional("EXE_ETA_FALLBACK_SECONDS", "300")),
+            build_repo=_optional_repo("BUILD_REPO"),
+            build_branch=_optional("BUILD_BRANCH", "main"),
             ai_base_url=_optional("AI_BASE_URL", "http://127.0.0.1:11434/v1"),
             ai_api_key=os.environ.get("AI_API_KEY", "").strip(),
             ai_model=_optional("AI_MODEL", ""),

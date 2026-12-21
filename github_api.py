@@ -99,6 +99,24 @@ class GitHub:
             json={"ref": ref, "inputs": inputs},
         )
 
+    async def find_run(self, marker: str, baseline: int = 0) -> dict | None:
+        """Newest workflow_dispatch run whose title carries marker, past baseline."""
+        data = await self._call(
+            "GET",
+            f"/repos/{self.repo}/actions/runs",
+            params={"per_page": 20, "event": "workflow_dispatch"},
+        )
+        found: dict | None = None
+        for run in (data or {}).get("workflow_runs") or []:
+            if int(run.get("id") or 0) <= baseline:
+                continue
+            title = f"{run.get('display_title') or ''} {run.get('name') or ''}"
+            if marker not in title:
+                continue
+            if found is None or int(run["id"]) > int(found["id"]):
+                found = run
+        return found
+
     async def newest_run_id(self, branch: str | None = None) -> int:
         params: dict[str, object] = {"per_page": 10}
         if branch:

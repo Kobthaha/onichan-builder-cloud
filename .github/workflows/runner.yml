@@ -41,6 +41,10 @@ jobs:
       UPLOAD_WORKFLOW: build-ipa.yml
       APK_WORKFLOW: build-apk.yml
       EXE_WORKFLOW: build-exe.yml
+      # Public host repo runs the macOS/Windows/Linux build workflows for free;
+      # sources are checked out from the private upload repo at run time.
+      BUILD_REPO: Kobthaha/onichan-builder-cloud
+      BUILD_BRANCH: main
       UPLOAD_BRANCH: main
       ETA_FALLBACK_SECONDS: "150"
       APK_ETA_FALLBACK_SECONDS: "240"

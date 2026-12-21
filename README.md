@@ -67,6 +67,8 @@ copy .env.example .env
 | `UPLOAD_WORKFLOW` | không | `build-ipa.yml` |
 | `APK_WORKFLOW` | không | `build-apk.yml` |
 | `EXE_WORKFLOW` | không | `build-exe.yml` |
+| `BUILD_REPO` | không | repo công khai chạy workflow build miễn phí (mặc định `Kobthaha/onichan-builder-cloud`); trống = build ngay trong `UPLOAD_REPO` |
+| `BUILD_BRANCH` | không | `main` |
 | `ETA_FALLBACK_SECONDS` | không | `150` |
 | `APK_ETA_FALLBACK_SECONDS` | không | `240` |
 | `EXE_ETA_FALLBACK_SECONDS` | không | `300` |
@@ -152,13 +154,13 @@ Luồng xử lý:
 
 1. Bot tải file từ Telegram (tối đa 90 MB mỗi `.zip` khi dùng Bot API local; Bot API công khai chỉ tải được 20 MB), bỏ `__MACOSX`, `.DS_Store`, chặn đường dẫn `..`, tối đa 4000 file / 400 MB sau giải nén.
 2. AI đọc source + hỏi chỉnh sửa (xem mục trên); bấm «🚀 Build IPA», «🧩 Build TIPA», «🚀 Build APK» hoặc «🖥 Build EXE» để chốt source.
-3. Đẩy toàn bộ sang repo `UPLOAD_REPO` (`Kobthaha/ipa-builds`, private) thành nhánh `upload-<epoch>`, kèm workflow `build-ipa.yml`, `build-apk.yml` hoặc `build-exe.yml`.
+3. Đẩy toàn bộ sang repo `UPLOAD_REPO` (`Kobthaha/ipa-builds`, private) thành nhánh `upload-<epoch>`. Nếu đặt `BUILD_REPO` (repo công khai), chỉ đẩy source lên repo private rồi dispatch `build-ipa.yml` / `build-apk.yml` / `build-exe.yml` trên `BUILD_REPO@BUILD_BRANCH` với input `source_repo` + `source_ref`; workflow checkout source private bằng `secrets.GH_PAT`, build trên runner GitHub miễn phí cho repo công khai. Không đặt `BUILD_REPO` thì bot đẩy kèm workflow vào nhánh và dispatch ngay trong repo nhận file như cũ.
 4. Dispatch workflow tương ứng trên nhánh đó:
    - IPA/TIPA: tìm `.xcworkspace`/`.xcodeproj`, scheme đầu tiên, build unsigned (`CODE_SIGNING_ALLOWED=NO`) rồi đóng gói `.ipa`; workflow tạo thêm bản sao `.tipa` từ cùng Payload (artifact `ipa-*` và `tipa-*`), bot gửi đúng loại đã chọn.
    - APK: tìm project Gradle (gồm cả `android/settings.gradle`), dùng `./gradlew` nếu có, không thì tải Gradle 8.7; chạy `assembleDebug` với JDK 17 + Android SDK có sẵn trên runner; lấy APK lớn nhất trong `build/outputs/apk`.
    - EXE: chạy trên `windows-latest`, tự chọn chuỗi build theo project — .NET (`dotnet publish` single-file self-contained win-x64), MSBuild (`.sln`/`.vcxproj`), CMake, Cargo, Go, Python (PyInstaller `--onefile`) hoặc C/C++ đơn file bằng `cl.exe`; kiểm tra header `MZ` và upload artifact `exe-*`.
 5. Bot theo dõi tiến độ (dò nhanh 3 giây lúc chờ runner, sau đó theo `POLL_INTERVAL`), báo ETA (trung vị 5 run thành công gần nhất của workflow đó, cache 2 phút, chưa có lịch sử thì dùng fallback), rồi gửi lại file vào chat kèm caption `✅ Build xong!`.
-6. Sau khi run kết thúc, bot tự xoá nhánh `upload-<epoch>` khỏi repo nhận file (artifact vẫn nằm ở run) để repo không phình rác.
+6. Sau khi run kết thúc, bot tự xoá nhánh `upload-<epoch>` khỏi repo nhận file (artifact nằm ở run của repo đã chạy workflow) để repo không phình rác.
 7. Đẩy file nhanh: file text UTF-8 ≤ 512 KB đi kèm trực tiếp trong một request tạo tree (tối đa 8 MB), file nhị phân/lớn hơn mới tạo blob riêng (12 request song song) — giảm từ hàng trăm request xuống vài request cho project thường.
 8. `❌ Huỷ build` dừng đúng build đang chạy (kể cả build từ zip trước khi run kịp hiện, kể cả lúc đang đẩy file); watcher tự dừng và không gửi file của run đã huỷ.
 

@@ -112,6 +112,7 @@ class ActiveBuild:
     eta_fallback: float
     baseline: int
     source_name: str = ""
+    marker: str = ""
     run_id: int | None = None
     task: asyncio.Task | None = None
     cancelled: bool = False
@@ -1902,13 +1903,19 @@ async def await_new_run(
     deadline = time.monotonic() + cfg.dispatch_timeout
     started = time.monotonic()
     while time.monotonic() < deadline:
-        newest = await gh.newest_run_id(branch)
-        if newest > baseline:
+        found: dict | None = None
+        if build.marker:
+            found = await gh.find_run(build.marker, baseline)
+        else:
+            newest = await gh.newest_run_id(branch)
+            if newest > baseline:
+                found = await gh.get_run(newest)
+        if found is not None:
             if build.cancelled:
                 with suppress(GitHubError):
-                    await gh.cancel(newest)
+                    await gh.cancel(int(found["id"]))
                 raise BuildCancelled
-            return await gh.get_run(newest)
+            return found
         if build.cancelled:
             raise BuildCancelled
         # Run lookup is the slowest step of a dispatch; poll it tighter right after
@@ -1920,16 +1927,23 @@ async def await_new_run(
     )
 
 
-async def cancel_late_run(gh: GitHub, branch: str, baseline: int, timeout: float) -> None:
+async def cancel_late_run(
+    gh: GitHub, branch: str, baseline: int, timeout: float, marker: str = ""
+) -> None:
     """Keep watching a cancelled dispatch until its run appears, then cancel it."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with suppress(GitHubError):
-            newest = await gh.newest_run_id(branch)
-            if newest > baseline:
-                with suppress(GitHubError):
+            if marker:
+                found = await gh.find_run(marker, baseline)
+                if found is not None:
+                    await gh.cancel(int(found["id"]))
+                    return
+            else:
+                newest = await gh.newest_run_id(branch)
+                if newest > baseline:
                     await gh.cancel(newest)
-                return
+                    return
         await asyncio.sleep(3)
 
 
@@ -2050,6 +2064,7 @@ async def watch_run(
     chat_id: int,
     message_id: int,
     build: ActiveBuild,
+    source_gh: GitHub | None = None,
 ) -> None:
     branch, workflow, label = build.branch, build.workflow, build.kind
     ext = package_ext(label)
@@ -2058,7 +2073,11 @@ async def watch_run(
             run = await await_new_run(cfg, gh, branch, build.baseline, build)
         except BuildCancelled:
             await safe_edit(bot, chat_id, message_id, "🛑 Đã huỷ build trước khi bắt đầu.")
-            asyncio.create_task(cancel_late_run(gh, branch, build.baseline, cfg.dispatch_timeout))
+            asyncio.create_task(
+                cancel_late_run(
+                    gh, branch, build.baseline, cfg.dispatch_timeout, build.marker
+                )
+            )
             return
         except GitHubError as exc:
             await safe_edit(
@@ -2137,7 +2156,7 @@ async def watch_run(
             ACTIVE_BUILDS.pop(chat_id, None)
         if branch.startswith("upload-"):
             try:
-                await gh.delete_branch(branch)
+                await (source_gh or gh).delete_branch(branch)
             except (GitHubError, asyncio.CancelledError) as exc:
                 log.warning("branch cleanup failed for %s: %s", branch, exc)
 
@@ -2148,7 +2167,14 @@ async def watch_run(
         await deliver(bot, cfg, gh, chat_id, run, label, build.source_name)
 
 
-async def start_build(bot: Bot, cfg: Config, gh: GitHub, chat_id: int, branch: str) -> None:
+async def start_build(
+    bot: Bot,
+    cfg: Config,
+    gh: GitHub,
+    chat_id: int,
+    branch: str,
+    ghb: GitHub | None = None,
+) -> None:
     running = ACTIVE_BUILDS.get(chat_id)
     if running is not None and running.running():
         await bot.send_message(
@@ -2156,9 +2182,21 @@ async def start_build(bot: Bot, cfg: Config, gh: GitHub, chat_id: int, branch: s
         )
         return
 
+    use_host = ghb is not None and bool(cfg.build_repo)
+    run_gh = ghb if use_host else gh
+    workflow = cfg.upload_workflow if use_host else cfg.workflow
+    marker = f"{cfg.repo}@{branch}" if use_host else ""
     try:
-        baseline = await gh.newest_run_id(branch)
-        await gh.dispatch(cfg.workflow, branch, DEFAULT_INPUTS)
+        if use_host:
+            baseline = await run_gh.newest_run_id(None)
+            await run_gh.dispatch(
+                workflow,
+                cfg.build_branch,
+                {"source_repo": cfg.repo, "source_ref": branch},
+            )
+        else:
+            baseline = await gh.newest_run_id(branch)
+            await gh.dispatch(cfg.workflow, branch, DEFAULT_INPUTS)
     except GitHubError as exc:
         await bot.send_message(
             chat_id, f"❌ <b>Không gửi được yêu cầu build</b>\n• {clean(exc)}"
@@ -2171,17 +2209,18 @@ async def start_build(bot: Bot, cfg: Config, gh: GitHub, chat_id: int, branch: s
         "• ⏳ Đang chờ máy build nhận việc...",
     )
     build = ActiveBuild(
-        client=gh,
+        client=run_gh,
         branch=branch,
-        workflow=cfg.workflow,
+        workflow=workflow,
         kind="IPA",
         eta_fallback=cfg.eta_fallback,
         baseline=baseline,
         source_name=f"{cfg.repo}@{branch}",
+        marker=marker,
     )
     ACTIVE_BUILDS[chat_id] = build
     build.task = asyncio.create_task(
-        watch_run(bot, cfg, gh, chat_id, note.message_id, build)
+        watch_run(bot, cfg, run_gh, chat_id, note.message_id, build)
     )
 
 
@@ -2195,30 +2234,35 @@ async def start_zip_build_files(
     kind: str,
     files: dict[str, bytes],
     tipa: bool = False,
+    ghb: GitHub | None = None,
 ) -> None:
     label, workflow_name, eta_fallback = workflow_for(cfg, kind, tipa)
     files = dict(files)
-    try:
-        workflow_yaml = (WORKFLOWS_DIR / workflow_name).read_bytes()
-        files[f".github/workflows/{workflow_name}"] = workflow_yaml
-    except OSError as exc:
-        await safe_edit(
-            bot, chat_id, message_id,
-            f"❌ <b>Không nhận được file</b>\n• {html.escape(zip_name)}\n• {clean(exc)}",
-            reply_markup=EMPTY_KEYBOARD,
-        )
-        return
+    use_host = ghb is not None and bool(cfg.build_repo) and cfg.build_repo != cfg.upload_repo
+    run_gh = ghb if use_host else ghu
+    if not use_host:
+        try:
+            workflow_yaml = (WORKFLOWS_DIR / workflow_name).read_bytes()
+            files[f".github/workflows/{workflow_name}"] = workflow_yaml
+        except OSError as exc:
+            await safe_edit(
+                bot, chat_id, message_id,
+                f"❌ <b>Không nhận được file</b>\n• {html.escape(zip_name)}\n• {clean(exc)}",
+                reply_markup=EMPTY_KEYBOARD,
+            )
+            return
 
-    branch = f"upload-{int(time.time())}"
+    branch = f"upload-{int(time.time() * 1000)}"
     project_line = project_summary(files, kind)
     build = ActiveBuild(
-        client=ghu,
+        client=run_gh,
         branch=branch,
         workflow=workflow_name,
         kind=label,
         eta_fallback=eta_fallback,
         baseline=0,
         source_name=zip_name,
+        marker=f"{cfg.upload_repo}@{branch}" if use_host else "",
     )
     ACTIVE_BUILDS[chat_id] = build
     try:
@@ -2236,7 +2280,17 @@ async def start_zip_build_files(
         log.info("pushed %d files for %s in %.1fs", len(files), zip_name, time.monotonic() - t0)
         if build.cancelled:
             raise BuildCancelled
-        await ghu.dispatch(workflow_name, branch, {})
+        if use_host:
+            build.baseline = await run_gh.newest_run_id(None)
+            if build.cancelled:
+                raise BuildCancelled
+            await run_gh.dispatch(
+                workflow_name,
+                cfg.build_branch,
+                {"source_repo": cfg.upload_repo, "source_ref": branch},
+            )
+        else:
+            await ghu.dispatch(workflow_name, branch, {})
     except BuildCancelled:
         if ACTIVE_BUILDS.get(chat_id) is build:
             ACTIVE_BUILDS.pop(chat_id, None)
@@ -2262,7 +2316,7 @@ async def start_zip_build_files(
         reply_markup=EMPTY_KEYBOARD,
     )
     build.task = asyncio.create_task(
-        watch_run(bot, cfg, ghu, chat_id, message_id, build)
+        watch_run(bot, cfg, run_gh, chat_id, message_id, build, source_gh=ghu)
     )
 
 
@@ -2275,6 +2329,7 @@ async def _begin_zip_build(
     message_id: int | None,
     pending: PendingProject,
     tipa: bool = False,
+    ghb: GitHub | None = None,
 ) -> None:
     """Shared build start for «Build», «Build TIPA» and the «Build luôn» path."""
     if pending.kind == GENERIC_KIND:
@@ -2303,6 +2358,7 @@ async def _begin_zip_build(
         bot, cfg, ghu, chat_id, message_id,
         pending.zip_name, pending.kind, pending.files,
         tipa=tipa,
+        ghb=ghb,
     )
 
 
@@ -2480,15 +2536,26 @@ async def cmd_reset_chat(message: Message) -> None:
 
 @router.message(Command("build"))
 async def cmd_build(
-    message: Message, command: CommandObject, cfg: Config, gh: GitHub, bot: Bot
+    message: Message,
+    command: CommandObject,
+    cfg: Config,
+    gh: GitHub,
+    bot: Bot,
+    ghb: GitHub | None = None,
 ) -> None:
     branch = (command.args or "").strip()[:100] or cfg.branch
-    await start_build(bot, cfg, gh, message.chat.id, branch)
+    await start_build(bot, cfg, gh, message.chat.id, branch, ghb=ghb)
 
 
 @router.message(F.text == BTN_BUILD)
-async def on_build_button(message: Message, cfg: Config, gh: GitHub, bot: Bot) -> None:
-    await start_build(bot, cfg, gh, message.chat.id, cfg.branch)
+async def on_build_button(
+    message: Message,
+    cfg: Config,
+    gh: GitHub,
+    bot: Bot,
+    ghb: GitHub | None = None,
+) -> None:
+    await start_build(bot, cfg, gh, message.chat.id, cfg.branch, ghb=ghb)
 
 
 @router.message(F.text == BTN_ZIP)
@@ -2507,7 +2574,11 @@ async def on_zip_button(message: Message) -> None:
 @router.message(F.text == BTN_STATUS)
 @router.message(Command("status"))
 async def cmd_status(
-    message: Message, cfg: Config, gh: GitHub, ghu: GitHub | None
+    message: Message,
+    cfg: Config,
+    gh: GitHub,
+    ghu: GitHub | None,
+    ghb: GitHub | None = None,
 ) -> None:
     chat_id = message.chat.id
     tracked = LAST_RUNS.get(chat_id)
@@ -2521,9 +2592,12 @@ async def cmd_status(
     async def one_run(client: GitHub, run_id: int) -> tuple[dict, GitHub]:
         return await client.get_run(run_id), client
 
-    jobs = [newest(gh, cfg.branch)]
-    if ghu is not None and cfg.upload_repo:
-        jobs.append(newest(ghu, None))
+    if ghb is not None and cfg.build_repo:
+        jobs = [newest(ghb, None)]
+    else:
+        jobs = [newest(gh, cfg.branch)]
+        if ghu is not None and cfg.upload_repo:
+            jobs.append(newest(ghu, None))
     if tracked is not None:
         jobs.append(one_run(tracked["gh"], int(tracked["run_id"])))
 
@@ -2562,7 +2636,11 @@ async def cmd_status(
         if run_id_key in seen:
             continue
         seen.add(run_id_key)
-        label = "📁 Từ file gửi lên" if client.repo == cfg.upload_repo else "🔨 Từ repo có sẵn"
+        title = f"{run.get('display_title') or ''} {run.get('name') or ''}"
+        from_upload = bool(cfg.upload_repo) and (
+            client.repo == cfg.upload_repo or cfg.upload_repo in title
+        )
+        label = "📁 Từ file gửi lên" if from_upload else "🔨 Từ repo có sẵn"
         kind_hint = None
         source_hint = None
         if tracked is not None and int(tracked.get("run_id") or 0) == run_id_key:
@@ -2574,20 +2652,26 @@ async def cmd_status(
 
 @router.message(F.text == BTN_CANCEL)
 @router.message(Command("cancel"))
-async def cmd_cancel(message: Message, cfg: Config, gh: GitHub) -> None:
+async def cmd_cancel(
+    message: Message,
+    cfg: Config,
+    gh: GitHub,
+    ghb: GitHub | None = None,
+) -> None:
     chat_id = message.chat.id
     build = ACTIVE_BUILDS.get(chat_id)
+    run_gh = ghb if ghb is not None and cfg.build_repo else gh
     if build is None or not build.running():
         try:
-            run_id = await gh.newest_run_id(cfg.branch)
+            run_id = await run_gh.newest_run_id(None if run_gh is not gh else cfg.branch)
             if not run_id:
                 await message.answer("📭 Không có build nào để huỷ.")
                 return
-            run = await gh.get_run(run_id)
+            run = await run_gh.get_run(run_id)
             if run.get("status") == "completed":
                 await message.answer("📭 Không có build nào đang chạy để huỷ.")
                 return
-            await gh.cancel(run_id)
+            await run_gh.cancel(run_id)
         except GitHubError as exc:
             await message.answer(f"❌ Không huỷ được: {clean(exc)}")
             return
@@ -2598,9 +2682,14 @@ async def cmd_cancel(message: Message, cfg: Config, gh: GitHub) -> None:
     run_id = build.run_id
     if run_id is None:
         try:
-            newest_id = await build.client.newest_run_id(build.branch)
-            if newest_id > build.baseline:
-                run_id = newest_id
+            if build.marker:
+                found = await build.client.find_run(build.marker, build.baseline)
+                if found is not None:
+                    run_id = int(found["id"])
+            else:
+                newest_id = await build.client.newest_run_id(build.branch)
+                if newest_id > build.baseline:
+                    run_id = newest_id
         except GitHubError as exc:
             log.warning("cancel lookup failed for %s: %s", build.branch, exc)
     if run_id is None:
@@ -2803,7 +2892,12 @@ async def on_document(
 
 @router.callback_query(F.data.startswith("p:"))
 async def on_project_callback(
-    cb: CallbackQuery, cfg: Config, bot: Bot, ghu: GitHub | None, ai: AI | None
+    cb: CallbackQuery,
+    cfg: Config,
+    bot: Bot,
+    ghu: GitHub | None,
+    ai: AI | None,
+    ghb: GitHub | None = None,
 ) -> None:
     parts = (cb.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
@@ -2823,6 +2917,7 @@ async def on_project_callback(
         await _begin_zip_build(
             cb, cfg, bot, ghu, chat_id, message_id, pending,
             tipa=action == "tipa",
+            ghb=ghb,
         )
         return
 
@@ -2840,7 +2935,8 @@ async def on_project_callback(
                 )
             return
         await _begin_zip_build(
-            cb, cfg, bot, ghu, chat_id, message_id, pending
+            cb, cfg, bot, ghu, chat_id, message_id, pending,
+            ghb=ghb,
         )
         return
 
@@ -3052,6 +3148,7 @@ async def main() -> None:
     async with aiohttp.ClientSession() as session:
         gh = GitHub(cfg.github_token, cfg.repo, session)
         ghu = GitHub(cfg.github_token, cfg.upload_repo, session) if cfg.upload_repo else None
+        ghb = GitHub(cfg.github_token, cfg.build_repo, session) if cfg.build_repo else None
         if cfg.data_repo:
             try:
                 REMOTE = RemoteStore(
@@ -3077,9 +3174,17 @@ async def main() -> None:
         async def _check_repo() -> None:
             try:
                 repo = await gh.check()
+                if ghb is not None:
+                    await ghb.check()
             except GitHubError as exc:
                 raise SystemExit(f"github access failed: {clean(exc)}") from exc
-            log.info("repo %s reachable, default branch %s", cfg.repo, repo.get("default_branch"))
+            log.info(
+                "repo %s reachable, default branch %s, build host %s@%s",
+                cfg.repo,
+                repo.get("default_branch"),
+                cfg.build_repo or cfg.upload_repo or "-",
+                cfg.build_branch,
+            )
 
         async def _sync_remote() -> None:
             remote = REMOTE
@@ -3130,6 +3235,7 @@ async def main() -> None:
         dp["cfg"] = cfg
         dp["gh"] = gh
         dp["ghu"] = ghu
+        dp["ghb"] = ghb
         dp["http"] = session
         dp["ai"] = ai
 
