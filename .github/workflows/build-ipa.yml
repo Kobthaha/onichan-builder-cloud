@@ -1,0 +1,139 @@
+name: build-ipa
+
+run-name: "build ${{ inputs.source_repo }}@${{ inputs.source_ref }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: Repo containing the uploaded source
+        required: true
+        default: Kobthaha/ipa-builds
+      source_ref:
+        description: Branch or tag to build
+        required: true
+      scheme:
+        description: Xcode scheme (blank = auto)
+        required: false
+        default: ""
+      configuration:
+        description: Build configuration
+        required: false
+        default: Release
+      workspace:
+        description: Path to .xcworkspace or .xcodeproj (blank = auto)
+        required: false
+        default: ""
+
+concurrency:
+  group: build-ipa-${{ inputs.source_ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.GH_PAT }}
+          fetch-depth: 1
+
+      - name: Show toolchain
+        run: xcodebuild -version
+
+      - name: Resolve project and scheme
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT="${{ inputs.workspace }}"
+          if [ -z "$PROJECT" ]; then
+            PROJECT=$(find . -maxdepth 3 -name '*.xcworkspace' -not -path '*/Pods/*' -not -path '*/.build/*' | head -n 1)
+          fi
+          if [ -z "$PROJECT" ]; then
+            PROJECT=$(find . -maxdepth 3 -name '*.xcodeproj' -not -path '*/Pods/*' | head -n 1)
+          fi
+          if [ -z "$PROJECT" ]; then
+            echo "no .xcworkspace or .xcodeproj under the repo root" >&2
+            exit 1
+          fi
+          SCHEME="${{ inputs.scheme }}"
+          if [ -z "$SCHEME" ]; then
+            if [[ "$PROJECT" == *.xcworkspace ]]; then
+              SCHEME=$(xcodebuild -workspace "$PROJECT" -list -json | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["workspace"]["schemes"][0])')
+            else
+              SCHEME=$(xcodebuild -project "$PROJECT" -list -json | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["project"]["schemes"][0])')
+            fi
+          fi
+          echo "project=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT="${{ steps.resolve.outputs.project }}"
+          SCHEME="${{ steps.resolve.outputs.scheme }}"
+          CONFIG="${{ inputs.configuration }}"
+          FLAG="-workspace"
+          if [[ "$PROJECT" == *.xcodeproj ]]; then FLAG="-project"; fi
+          xcodebuild "$FLAG" "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIG" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build | tee "$RUNNER_TEMP/build.log"
+
+      - name: Package IPA
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          SCHEME="${{ steps.resolve.outputs.scheme }}"
+          APP=$(find "$RUNNER_TEMP/dd/Build/Products" -maxdepth 2 -name '*.app' -type d | head -n 1)
+          if [ -z "$APP" ]; then
+            echo "no .app produced" >&2
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/Payload"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          zip -qry "${SCHEME}.ipa" Payload
+          # TrollStore .tipa is the same unsigned IPA archive with a .tipa extension.
+          cp -f "${SCHEME}.ipa" "${SCHEME}.tipa"
+          ls -lh "${SCHEME}.ipa" "${SCHEME}.tipa"
+          echo "ipa=$RUNNER_TEMP/${SCHEME}.ipa" >> "$GITHUB_OUTPUT"
+          echo "tipa=$RUNNER_TEMP/${SCHEME}.tipa" >> "$GITHUB_OUTPUT"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-${{ github.run_number }}
+          path: ${{ steps.package.outputs.ipa }}
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload TIPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: tipa-${{ github.run_number }}
+          path: ${{ steps.package.outputs.tipa }}
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+          retention-days: 3
