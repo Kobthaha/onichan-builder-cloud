@@ -1,0 +1,172 @@
+name: build-ipa-signed
+
+run-name: "signed build ${{ inputs.source_repo }}@${{ inputs.source_ref }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: Repo containing the uploaded source
+        required: true
+        default: Kobthaha/ipa-builds
+      source_ref:
+        description: Branch or tag to build
+        required: true
+      scheme:
+        description: Xcode scheme (blank = auto)
+        required: false
+        default: ""
+      configuration:
+        description: Build configuration
+        required: false
+        default: Release
+      entitlements:
+        description: Entitlements path inside source repo (blank = auto)
+        required: false
+        default: ""
+
+concurrency:
+  group: build-ipa-signed-${{ inputs.source_ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.GH_PAT }}
+          fetch-depth: 1
+
+      - name: Show toolchain
+        run: xcodebuild -version
+
+      - name: Resolve project and scheme
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT=$(find . -maxdepth 3 -name '*.xcworkspace' -not -path '*/Pods/*' -not -path '*/.build/*' | head -n 1)
+          if [ -z "$PROJECT" ]; then
+            PROJECT=$(find . -maxdepth 3 -name '*.xcodeproj' -not -path '*/Pods/*' | head -n 1)
+          fi
+          if [ -z "$PROJECT" ]; then
+            echo "no .xcworkspace or .xcodeproj under the repo root" >&2
+            exit 1
+          fi
+          SCHEME="${{ inputs.scheme }}"
+          if [ -z "$SCHEME" ]; then
+            if [[ "$PROJECT" == *.xcworkspace ]]; then
+              SCHEME=$(xcodebuild -workspace "$PROJECT" -list -json | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["workspace"]["schemes"][0])')
+            else
+              SCHEME=$(xcodebuild -project "$PROJECT" -list -json | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["project"]["schemes"][0])')
+            fi
+          fi
+          echo "project=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT="${{ steps.resolve.outputs.project }}"
+          SCHEME="${{ steps.resolve.outputs.scheme }}"
+          CONFIG="${{ inputs.configuration }}"
+          FLAG="-workspace"
+          if [[ "$PROJECT" == *.xcodeproj ]]; then FLAG="-project"; fi
+          set -o pipefail
+          xcodebuild "$FLAG" "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIG" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Install ldid
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/ldid" \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_arm64
+          chmod +x "$RUNNER_TEMP/ldid"
+          "$RUNNER_TEMP/ldid" -h >/dev/null 2>&1 || true
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Sign with entitlements
+        id: sign
+        shell: bash
+        run: |
+          set -euo pipefail
+          SCHEME="${{ steps.resolve.outputs.scheme }}"
+          APP=$(find "$RUNNER_TEMP/dd/Build/Products" -maxdepth 2 -name '*.app' -type d | head -n 1)
+          if [ -z "$APP" ]; then
+            echo "no .app produced" >&2
+            exit 1
+          fi
+          EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
+          ENT="${{ inputs.entitlements }}"
+          if [ -z "$ENT" ]; then
+            for cand in ThreeOneOSFive/UniversalTrollStore.entitlements ThreeOneOSFive/ThreeOneOSFive.entitlements; do
+              if [ -f "$cand" ]; then ENT="$cand"; fi
+            done
+          fi
+          if [ ! -f "$ENT" ]; then
+            echo "entitlements file not found" >&2
+            ls -la ThreeOneOSFive | head -40 >&2 || true
+            exit 1
+          fi
+          echo "signing $APP/$EXEC with $ENT"
+          "$RUNNER_TEMP/ldid" -S"$ENT" "$APP/$EXEC"
+          "$RUNNER_TEMP/ldid" -e "$APP/$EXEC" | head -60
+          otool -l "$APP/$EXEC" | grep -A3 LC_CODE_SIGNATURE || true
+          echo "app=$APP" >> "$GITHUB_OUTPUT"
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+
+      - name: Package IPA
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="${{ steps.sign.outputs.app }}"
+          SCHEME="${{ steps.sign.outputs.scheme }}"
+          rm -rf "$RUNNER_TEMP/Payload"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          zip -qry "${SCHEME}.ipa" Payload
+          cp -f "${SCHEME}.ipa" "${SCHEME}.tipa"
+          ls -lh "${SCHEME}.ipa" "${SCHEME}.tipa"
+          echo "ipa=$RUNNER_TEMP/${SCHEME}.ipa" >> "$GITHUB_OUTPUT"
+          echo "tipa=$RUNNER_TEMP/${SCHEME}.tipa" >> "$GITHUB_OUTPUT"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-signed-${{ github.run_number }}
+          path: ${{ steps.package.outputs.ipa }}
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload TIPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: tipa-signed-${{ github.run_number }}
+          path: ${{ steps.package.outputs.tipa }}
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-signed-${{ github.run_number }}
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+          retention-days: 3
