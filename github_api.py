@@ -100,7 +100,7 @@ class GitHub:
         )
 
     async def find_run(self, marker: str, baseline: int = 0) -> dict | None:
-        """Newest workflow_dispatch run whose title carries marker, past baseline."""
+        """Newest build run whose title carries marker, past baseline."""
         data = await self._call(
             "GET",
             f"/repos/{self.repo}/actions/runs",
@@ -108,6 +108,8 @@ class GitHub:
         )
         found: dict | None = None
         for run in (data or {}).get("workflow_runs") or []:
+            if not str(run.get("path") or "").startswith(".github/workflows/build-"):
+                continue
             if int(run.get("id") or 0) <= baseline:
                 continue
             title = f"{run.get('display_title') or ''} {run.get('name') or ''}"
@@ -116,6 +118,18 @@ class GitHub:
             if found is None or int(run["id"]) > int(found["id"]):
                 found = run
         return found
+
+    async def newest_build_run_id(self) -> int:
+        """Newest run that belongs to a build workflow, ignoring bot runs."""
+        data = await self._call(
+            "GET", f"/repos/{self.repo}/actions/runs", params={"per_page": 30}
+        )
+        ids = [
+            int(r["id"])
+            for r in (data or {}).get("workflow_runs") or []
+            if str(r.get("path") or "").startswith(".github/workflows/build-")
+        ]
+        return max(ids, default=0)
 
     async def newest_run_id(self, branch: str | None = None) -> int:
         params: dict[str, object] = {"per_page": 10}

@@ -2188,7 +2188,7 @@ async def start_build(
     marker = f"{cfg.repo}@{branch}" if use_host else ""
     try:
         if use_host:
-            baseline = await run_gh.newest_run_id(None)
+            baseline = await run_gh.newest_build_run_id()
             await run_gh.dispatch(
                 workflow,
                 cfg.build_branch,
@@ -2281,7 +2281,7 @@ async def start_zip_build_files(
         if build.cancelled:
             raise BuildCancelled
         if use_host:
-            build.baseline = await run_gh.newest_run_id(None)
+            build.baseline = await run_gh.newest_build_run_id()
             if build.cancelled:
                 raise BuildCancelled
             await run_gh.dispatch(
@@ -2584,7 +2584,10 @@ async def cmd_status(
     tracked = LAST_RUNS.get(chat_id)
 
     async def newest(client: GitHub, branch: str | None) -> tuple[dict, GitHub] | None:
-        run_id = await client.newest_run_id(branch)
+        if client is ghb and ghb is not None:
+            run_id = await client.newest_build_run_id()
+        else:
+            run_id = await client.newest_run_id(branch)
         if not run_id:
             return None
         return await client.get_run(run_id), client
@@ -2663,7 +2666,10 @@ async def cmd_cancel(
     run_gh = ghb if ghb is not None and cfg.build_repo else gh
     if build is None or not build.running():
         try:
-            run_id = await run_gh.newest_run_id(None if run_gh is not gh else cfg.branch)
+            if run_gh is ghb and ghb is not None:
+                run_id = await run_gh.newest_build_run_id()
+            else:
+                run_id = await run_gh.newest_run_id(cfg.branch)
             if not run_id:
                 await message.answer("📭 Không có build nào để huỷ.")
                 return
