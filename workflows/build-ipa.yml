@@ -36,10 +36,10 @@ jobs:
           set -euo pipefail
           PROJECT="${{ inputs.workspace }}"
           if [ -z "$PROJECT" ]; then
-            PROJECT=$(find . -maxdepth 3 -name '*.xcworkspace' -not -path '*/Pods/*' -not -path '*/.build/*' | head -n 1)
+            PROJECT=$(find . -maxdepth 6 -name '*.xcworkspace' -not -path '*/Pods/*' -not -path '*/.build/*' | head -n 1)
           fi
           if [ -z "$PROJECT" ]; then
-            PROJECT=$(find . -maxdepth 3 -name '*.xcodeproj' -not -path '*/Pods/*' | head -n 1)
+            PROJECT=$(find . -maxdepth 6 -name '*.xcodeproj' -not -path '*/Pods/*' | head -n 1)
           fi
           if [ -z "$PROJECT" ]; then
             echo "no .xcworkspace or .xcodeproj under the repo root" >&2

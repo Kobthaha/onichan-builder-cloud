@@ -208,6 +208,26 @@ class GitHub:
         self._eta_cache[workflow] = (now, value)
         return value
 
+    async def run_jobs(self, run_id: int) -> list[dict]:
+        data = await self._call(
+            "GET",
+            f"/repos/{self.repo}/actions/runs/{run_id}/jobs",
+            params={"per_page": 50},
+        )
+        return (data or {}).get("jobs") or []
+
+    async def rerun_failed_jobs(self, run_id: int) -> bool:
+        """Re-run failed/cancelled jobs; False when GitHub refuses (e.g. already rerun)."""
+        try:
+            await self._call(
+                "POST",
+                f"/repos/{self.repo}/actions/runs/{run_id}/rerun-failed-jobs",
+            )
+        except GitHubError as exc:
+            log.warning("rerun failed jobs for run %s: %s", run_id, exc)
+            return False
+        return True
+
     async def cancel(self, run_id: int) -> None:
         await self._call("POST", f"/repos/{self.repo}/actions/runs/{run_id}/cancel")
 

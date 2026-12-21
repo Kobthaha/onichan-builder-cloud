@@ -1977,6 +1977,51 @@ async def cancel_late_run(
         await asyncio.sleep(3)
 
 
+RUNNER_UNAVAILABLE_RETRIES = 3
+RUNNER_RERUN_WAIT_SECONDS = 90.0
+
+
+def job_never_acquired(jobs: list[dict]) -> bool:
+    """True when every job ended without a runner ever picking it up.
+
+    GitHub-hosted macOS capacity crunches leave jobs queued ~15 min, then
+    cancel them with runner_id 0, no steps and no logs. Re-running recovers
+    without re-uploading the source branch.
+    """
+    if not jobs:
+        return False
+    for job in jobs:
+        if str(job.get("status") or "") != "completed":
+            return False
+        if job.get("steps"):
+            return False
+        if str(job.get("runner_name") or "").strip():
+            return False
+        if job.get("runner_id") not in (0, None):
+            return False
+        if str(job.get("conclusion") or "") not in ("cancelled", "failure"):
+            return False
+    return True
+
+
+async def wait_rerun_start(
+    gh: GitHub, run_id: int, old_attempt: int, timeout: float = RUNNER_RERUN_WAIT_SECONDS
+) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        await asyncio.sleep(3)
+        try:
+            fresh = await gh.get_run(run_id)
+        except GitHubError as exc:
+            log.warning("rerun status lookup failed for run %s: %s", run_id, exc)
+            continue
+        if str(fresh.get("status") or "") != "completed" or int(
+            fresh.get("run_attempt") or 0
+        ) > old_attempt:
+            return True
+    return False
+
+
 async def deliver(
     bot: Bot,
     cfg: Config,
@@ -2140,6 +2185,7 @@ async def watch_run(
 
         last_text = ""
         last_number = 0
+        runner_retries = 0
         while True:
             try:
                 run = await gh.get_run(run_id)
@@ -2166,6 +2212,36 @@ async def watch_run(
                 last_text = text
 
             if run.get("status") == "completed":
+                if (
+                    not build.cancelled
+                    and run.get("conclusion") != "success"
+                    and runner_retries < RUNNER_UNAVAILABLE_RETRIES
+                ):
+                    try:
+                        jobs = await gh.run_jobs(run_id)
+                    except GitHubError as exc:
+                        log.warning("job list failed for run %s: %s", run_id, exc)
+                        jobs = []
+                    if job_never_acquired(jobs) and await gh.rerun_failed_jobs(run_id):
+                        runner_retries += 1
+                        attempt = int(run.get("run_attempt") or 1)
+                        log.info(
+                            "run %s not acquired by runner; rerun %d/%d",
+                            run_id,
+                            runner_retries,
+                            RUNNER_UNAVAILABLE_RETRIES,
+                        )
+                        await bot.send_message(
+                            chat_id,
+                            f"⏳ <b>GitHub chưa có runner macOS cho lần chạy "
+                            f"#{run.get('run_number') or run_id}</b>\n"
+                            "• Job bị huỷ trước khi nhận máy — bot tự thử lại "
+                            f"({runner_retries}/{RUNNER_UNAVAILABLE_RETRIES}).",
+                        )
+                        if await wait_rerun_start(gh, run_id, attempt):
+                            started = time.monotonic()
+                            last_text = ""
+                            continue
                 break
 
             if time.monotonic() - started > cfg.build_timeout:
