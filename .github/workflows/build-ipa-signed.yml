@@ -114,7 +114,7 @@ jobs:
           ENT="${{ inputs.entitlements }}"
           if [ -z "$ENT" ]; then
             for cand in ThreeOneOSFive/UniversalTrollStore.entitlements ThreeOneOSFive/ThreeOneOSFive.entitlements; do
-              if [ -f "$cand" ]; then ENT="$cand"; fi
+              if [ -f "$cand" ]; then ENT="$cand"; break; fi
             done
           fi
           if [ ! -f "$ENT" ]; then
