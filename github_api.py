@@ -28,6 +28,7 @@ BLOB_CONCURRENCY = 12
 # with the git CLI instead, which handles big binaries fine.
 GIT_PUSH_TOTAL_BYTES = 24 * 1024 * 1024
 GIT_PUSH_FILE_BYTES = 20 * 1024 * 1024
+ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
 
 
 class GitHubError(RuntimeError):
@@ -130,6 +131,28 @@ class GitHub:
             if str(r.get("path") or "").startswith(".github/workflows/build-")
         ]
         return max(ids, default=0)
+
+    async def active_workflow_run_ids(
+        self, workflow: str, *, exclude_events: tuple[str, ...] = ()
+    ) -> set[int]:
+        """Run ids of one workflow still queued or in progress."""
+        data = await self._call(
+            "GET",
+            f"/repos/{self.repo}/actions/workflows/{workflow}/runs",
+            params={"per_page": 50},
+        )
+        result: set[int] = set()
+        for run in (data or {}).get("workflow_runs") or []:
+            if str(run.get("status") or "") not in ACTIVE_RUN_STATUSES:
+                continue
+            if exclude_events and str(run.get("event") or "") in exclude_events:
+                continue
+            raw_id = run.get("id")
+            if isinstance(raw_id, int) or (
+                isinstance(raw_id, str) and raw_id.isdigit()
+            ):
+                result.add(int(raw_id))
+        return result
 
     async def newest_run_id(self, branch: str | None = None) -> int:
         params: dict[str, object] = {"per_page": 10}
@@ -322,6 +345,9 @@ class GitHub:
                 "user.name=onichan-builder",
                 "-c",
                 "user.email=onichan-builder@users.noreply.github.com",
+                # Level 1 keeps push CPU low; GitHub recompresses server-side.
+                "-c",
+                "core.compression=1",
             ]
             t0 = time.monotonic()
             await self._git(git + ["init", "-q"], env)

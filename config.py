@@ -69,6 +69,7 @@ class Config:
     self_ref: str = "main"
     bot_lifetime: float = 0.0
     shutdown_grace: float = 1200.0
+    handover_lead: float = 300.0
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -125,4 +126,5 @@ class Config:
             self_ref=_optional("SELF_REF", "main"),
             bot_lifetime=float(_optional("BOT_LIFETIME_SECONDS", "0")),
             shutdown_grace=float(_optional("SHUTDOWN_GRACE_SECONDS", "1200")),
+            handover_lead=float(_optional("HANDOVER_LEAD_SECONDS", "300")),
         )

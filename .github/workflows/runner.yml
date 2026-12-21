@@ -7,13 +7,13 @@ on:
         description: "Bot lifetime before self-chaining (seconds; default 18600)"
         required: false
         default: "18600"
+      handover:
+        description: "Set to 1 by a retiring runner so this run waits for it before polling"
+        required: false
+        default: "0"
   schedule:
     # Backup restart if the self-dispatch chain is ever broken (UTC).
     - cron: "17 */6 * * *"
-
-concurrency:
-  group: onichan-builder-runner
-  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -21,7 +21,7 @@ permissions:
 jobs:
   bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 360
     env:
       PYTHONUTF8: "1"
       PYTHONUNBUFFERED: "1"
@@ -31,7 +31,7 @@ jobs:
       WORKFLOW_FILE: build-unsigned-ipa.yml
       DEFAULT_BRANCH: main
       ALLOWED_USER_IDS: "5813172476,8790689026"
-      POLL_INTERVAL: "5"
+      POLL_INTERVAL: "3"
       DISPATCH_TIMEOUT: "180"
       BUILD_TIMEOUT: "2400"
       MAX_DOWNLOAD_MB: "200"
@@ -65,6 +65,8 @@ jobs:
       SELF_REF: main
       BOT_LIFETIME_SECONDS: ${{ github.event.inputs.lifetime_seconds || '18600' }}
       SHUTDOWN_GRACE_SECONDS: "1200"
+      RUNNER_HANDOVER: ${{ github.event.inputs.handover || '0' }}
+      HANDOVER_LEAD_SECONDS: "300"
       OLLAMA_HOST: 127.0.0.1:11434
       OLLAMA_MODELS: /home/runner/.ollama/models
       OLLAMA_KEEP_ALIVE: 30m

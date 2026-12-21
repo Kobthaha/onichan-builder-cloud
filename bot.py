@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import lzma
+import os
 import re
 import shutil
 import subprocess
@@ -1029,7 +1030,10 @@ def list_saved(chat_id: int) -> list[dict]:
         if not entry.is_dir() or not valid_pid(entry.name):
             continue
         meta = _read_meta(entry / "meta.json")
-        if meta and meta.get("id") == entry.name and (entry / "source.zip").is_file():
+        has_source = (entry / "source.zip").is_file() or (
+            entry / "source.zip.remote"
+        ).is_file()
+        if meta and meta.get("id") == entry.name and has_source:
             projects.append(meta)
     projects.sort(key=lambda m: float(m.get("updated") or 0), reverse=True)
     return projects
@@ -1247,7 +1251,33 @@ async def list_saved_async(chat_id: int) -> list[dict]:
     return await asyncio.to_thread(list_saved, chat_id)
 
 
+async def _fetch_remote_source(chat_id: int, pid: str, marker: Path) -> None:
+    remote = REMOTE
+    if remote is None:
+        return
+    try:
+        sha = (await asyncio.to_thread(marker.read_text, encoding="utf-8")).strip()
+        if not sha:
+            return
+        data = await remote.fetch_blob(sha)
+        dest = marker.with_name("source.zip")
+        tmp = dest.with_name("source.zip.tmp")
+        await asyncio.to_thread(tmp.write_bytes, data)
+        await asyncio.to_thread(tmp.replace, dest)
+        with suppress(OSError):
+            await asyncio.to_thread(marker.unlink)
+        log.info(
+            "fetched saved project source %s/%s (%d bytes)", chat_id, pid, len(data)
+        )
+    except (RemoteStoreError, OSError, aiohttp.ClientError, ValueError) as exc:
+        log.warning("remote source fetch failed for %s/%s: %s", chat_id, pid, exc)
+
+
 async def load_saved_async(chat_id: int, pid: str) -> PendingProject | None:
+    if valid_pid(pid):
+        marker = _project_dir(chat_id, pid) / "source.zip.remote"
+        if marker.is_file():
+            await _fetch_remote_source(chat_id, pid, marker)
     return await asyncio.to_thread(load_saved, chat_id, pid)
 
 
@@ -3134,6 +3164,74 @@ async def on_free_text(
     )
 
 
+HANDOVER_POLL_SECONDS = 5.0
+HANDOVER_WAIT_SLACK_SECONDS = 300.0
+
+
+def successor_inputs(cfg: Config) -> dict[str, str]:
+    """Workflow inputs for the runner run that takes over from this one."""
+    return {
+        "lifetime_seconds": str(int(cfg.bot_lifetime)),
+        "handover": "1",
+    }
+
+
+async def claim_runner_slot(
+    self_gh: GitHub | None,
+    workflow: str,
+    run_id: int,
+    *,
+    handover: bool,
+    wait_limit: float,
+    poll: float = HANDOVER_POLL_SECONDS,
+    sleep=asyncio.sleep,
+) -> str:
+    """Decide whether this runner run should poll Telegram.
+
+    The oldest active run of the runner workflow serves. A handover run waits
+    (bounded) for the retiring older run to finish; a scheduled or manual run
+    exits immediately while any other run is active.
+    """
+    if self_gh is None or run_id <= 0:
+        return "proceed"
+    deadline = time.monotonic() + max(wait_limit, 0.0)
+    errors = 0
+    last_waiting: tuple[int, ...] = ()
+    while True:
+        active: set[int] | None = None
+        try:
+            active = await self_gh.active_workflow_run_ids(workflow)
+            errors = 0
+        except GitHubError as exc:
+            errors += 1
+            log.warning("runner slot check failed (%d): %s", errors, exc)
+        if active is not None:
+            others = active - {run_id}
+            if not others:
+                return "proceed"
+            if not handover:
+                log.info("another runner run is active (%s); exiting", sorted(others))
+                return "exit"
+            waiting = tuple(sorted(rid for rid in others if rid < run_id))
+            if not waiting:
+                return "proceed"
+            if waiting != last_waiting:
+                last_waiting = waiting
+                log.info(
+                    "handover run %s waiting for older runner run(s) %s",
+                    run_id,
+                    waiting,
+                )
+        elif not handover and errors >= 3:
+            log.warning("runner slot check unavailable; starting without election")
+            return "proceed"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            log.warning("runner slot wait limit %.0fs reached", wait_limit)
+            return "timeout"
+        await sleep(min(poll, max(remaining, 0.0)))
+
+
 async def main() -> None:
     global REMOTE
     logging.basicConfig(
@@ -3143,9 +3241,10 @@ async def main() -> None:
     cfg = Config.from_env()
     log.info("owner-only mode, allowed user ids: %s", sorted(cfg.allowed_users))
     log.info(
-        "lifetime=%.0fs grace=%.0fs data_repo=%s self_repo=%s@%s",
+        "lifetime=%.0fs grace=%.0fs handover_lead=%.0fs data_repo=%s self_repo=%s@%s",
         cfg.bot_lifetime,
         cfg.shutdown_grace,
+        cfg.handover_lead,
         cfg.data_repo or "-",
         cfg.self_repo or "-",
         cfg.self_ref,
@@ -3155,6 +3254,9 @@ async def main() -> None:
         gh = GitHub(cfg.github_token, cfg.repo, session)
         ghu = GitHub(cfg.github_token, cfg.upload_repo, session) if cfg.upload_repo else None
         ghb = GitHub(cfg.github_token, cfg.build_repo, session) if cfg.build_repo else None
+        self_gh = (
+            GitHub(cfg.github_token, cfg.self_repo, session) if cfg.self_repo else None
+        )
         if cfg.data_repo:
             try:
                 REMOTE = RemoteStore(
@@ -3197,13 +3299,13 @@ async def main() -> None:
             if remote is None:
                 return
             try:
-                pulled = await remote.pull_projects(PROJECTS_ROOT)
+                pulled = await remote.pull_metadata(PROJECTS_ROOT)
                 log.info(
-                    "remote saved projects synced: %d new/updated from %s@%s",
+                    "remote saved metadata synced: %d updated from %s@%s (zips on demand)",
                     pulled, cfg.data_repo, cfg.data_branch,
                 )
             except (RemoteStoreError, aiohttp.ClientError, OSError) as exc:
-                log.warning("remote saved-project pull failed: %s", exc)
+                log.warning("remote saved metadata pull failed: %s", exc)
 
         async def _warm_ai() -> None:
             if ai is None:
@@ -3308,27 +3410,59 @@ async def main() -> None:
                 )
                 await asyncio.sleep(min(2.0, remaining))
 
-        log.info("polling")
-        polling_task = asyncio.create_task(dp.start_polling(bot))
-        if cfg.bot_lifetime > 0:
-            done, _ = await asyncio.wait({polling_task}, timeout=cfg.bot_lifetime)
-            if not done:
-                log.info("bot lifetime %.0fs reached", cfg.bot_lifetime)
-                await _wait_active_builds()
-                await dp.stop_polling()
-                try:
-                    await asyncio.wait_for(polling_task, timeout=60)
-                except asyncio.TimeoutError:
-                    log.warning("polling task did not stop within 60s")
-            else:
-                await polling_task
-        else:
-            await polling_task
-
-        if cfg.bot_lifetime > 0 and cfg.self_repo:
+        run_id = 0
+        raw_run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+        if raw_run_id.isdigit():
+            run_id = int(raw_run_id)
+        handover = os.environ.get("RUNNER_HANDOVER", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        if self_gh is not None and run_id > 0 and cfg.bot_lifetime > 0:
+            wait_limit = (
+                cfg.handover_lead + cfg.shutdown_grace + HANDOVER_WAIT_SLACK_SECONDS
+            )
+            verdict = await claim_runner_slot(
+                self_gh,
+                cfg.self_workflow,
+                run_id,
+                handover=handover,
+                wait_limit=wait_limit,
+            )
             log.info(
-                "dispatching next run %s/%s@%s",
-                cfg.self_repo, cfg.self_workflow, cfg.self_ref,
+                "runner slot: run_id=%s handover=%s verdict=%s",
+                run_id,
+                handover,
+                verdict,
+            )
+            if verdict != "proceed":
+                return
+
+        successor_sent = False
+
+        async def _try_dispatch(reason: str) -> bool:
+            nonlocal successor_sent
+            if successor_sent:
+                return True
+            if self_gh is not None and run_id > 0:
+                try:
+                    active = await self_gh.active_workflow_run_ids(
+                        cfg.self_workflow, exclude_events=("schedule",)
+                    )
+                except GitHubError as exc:
+                    log.warning("successor check failed: %s", exc)
+                    active = set()
+                newer = sorted(rid for rid in active if rid > run_id)
+                if newer:
+                    log.info(
+                        "successor run already active (%s); not dispatching (%s)",
+                        newer, reason,
+                    )
+                    successor_sent = True
+                    return True
+            inputs = successor_inputs(cfg)
+            log.info(
+                "dispatching next run %s/%s@%s (%s) inputs=%s",
+                cfg.self_repo, cfg.self_workflow, cfg.self_ref, reason, inputs,
             )
             try:
                 await dispatch_workflow(
@@ -3337,10 +3471,52 @@ async def main() -> None:
                     cfg.self_repo,
                     cfg.self_workflow,
                     cfg.self_ref,
+                    inputs=inputs,
                 )
             except RemoteStoreError as exc:
-                log.error("self-dispatch failed: %s", exc)
-                raise SystemExit(1) from exc
+                log.error("self-dispatch failed (%s): %s", reason, exc)
+                return False
+            successor_sent = True
+            return True
+
+        log.info("polling")
+        polling_task = asyncio.create_task(dp.start_polling(bot))
+        if cfg.bot_lifetime > 0:
+            deadline = time.monotonic() + cfg.bot_lifetime
+            lead = min(max(cfg.handover_lead, 0.0), cfg.bot_lifetime / 2.0)
+            dispatch_at = deadline - lead
+            lifetime_over = False
+            while True:
+                now = time.monotonic()
+                if cfg.self_repo and not successor_sent and now >= dispatch_at:
+                    if await _try_dispatch("pre-dispatch"):
+                        continue
+                    next_wait = min(20.0, max(deadline - time.monotonic(), 0.0))
+                elif cfg.self_repo and not successor_sent:
+                    next_wait = max(dispatch_at - now, 0.0)
+                else:
+                    next_wait = max(deadline - now, 0.0)
+                done, _ = await asyncio.wait({polling_task}, timeout=next_wait)
+                if done:
+                    await polling_task
+                    break
+                if time.monotonic() >= deadline:
+                    lifetime_over = True
+                    break
+            if lifetime_over:
+                log.info("bot lifetime %.0fs reached", cfg.bot_lifetime)
+                await _wait_active_builds()
+                await dp.stop_polling()
+                try:
+                    await asyncio.wait_for(polling_task, timeout=60)
+                except asyncio.TimeoutError:
+                    log.warning("polling task did not stop within 60s")
+        else:
+            await polling_task
+
+        if cfg.bot_lifetime > 0 and cfg.self_repo:
+            if not await _try_dispatch("exit"):
+                raise SystemExit(1)
             log.info("next run dispatched")
 
 

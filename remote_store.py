@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +92,7 @@ class RemoteStore:
         # Blob shas already present in the data repo; re-pushing unchanged files
         # (meta on re-analysis, zip after metadata-only saves) skips the upload.
         self._known_blobs: set[str] = set()
+        self._remote_projects: dict[tuple[int, str], dict[str, str]] = {}
 
     async def _call(
         self,
@@ -252,6 +254,124 @@ class RemoteStore:
                     continue
                 raise
         raise RemoteStoreError(last or "failed to commit data tree")
+
+    async def fetch_blob(self, sha: str) -> bytes:
+        data = await self._blob(sha)
+        if git_blob_sha(data) != sha:
+            raise RemoteStoreError(f"blob checksum mismatch for {sha}")
+        return data
+
+    async def pull_metadata(self, projects_root: Path) -> int:
+        """Sync saved-project metadata; source zips download on first open.
+
+        Cold runner starts used to pull every saved source zip (hundreds of MB)
+        before polling began. The marker file names the source blob; load_saved_async
+        fetches just that zip on demand.
+        """
+        entries = await self._tree()
+        wanted: dict[tuple[int, str], dict[str, str]] = {}
+        prefix = "projects/"
+        for entry in entries:
+            if entry.get("type") != "blob":
+                continue
+            path = str(entry.get("path") or "")
+            if not path.startswith(prefix):
+                continue
+            parts = path.split("/")
+            if len(parts) != 4:
+                continue
+            _, chat_raw, pid, filename = parts
+            if filename not in PROJECT_FILES:
+                continue
+            if not chat_raw.isdigit() or not valid_remote_pid(pid):
+                continue
+            chat = int(chat_raw)
+            if chat <= 0:
+                continue
+            sha = str(entry.get("sha") or "")
+            if not sha:
+                continue
+            wanted.setdefault((chat, pid), {})[filename] = sha
+        self._remote_projects = wanted
+        if not wanted:
+            return 0
+
+        root = Path(projects_root)
+        semaphore = asyncio.Semaphore(BLOB_CONCURRENCY)
+
+        async def fetch_meta(sha: str) -> bytes:
+            async with semaphore:
+                return await self.fetch_blob(sha)
+
+        async def sync_project(chat: int, pid: str, files: dict[str, str]) -> bool:
+            if "meta.json" not in files or "source.zip" not in files:
+                log.warning("skipping incomplete remote project %s/%s", chat, pid)
+                return False
+            target = root / str(chat) / pid
+            meta_path = target / "meta.json"
+            zip_path = target / "source.zip"
+            marker = target / "source.zip.remote"
+            existing = b""
+            if meta_path.is_file():
+                try:
+                    existing = await asyncio.to_thread(meta_path.read_bytes)
+                except OSError:
+                    existing = b""
+            changed = False
+            meta_bytes = existing
+            if git_blob_sha(existing) != files["meta.json"]:
+                meta_bytes = await fetch_meta(files["meta.json"])
+                changed = True
+            try:
+                meta = json.loads(meta_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise RemoteStoreError(f"remote meta invalid for {chat}/{pid}") from exc
+            if not isinstance(meta, dict) or str(meta.get("id") or "") != pid:
+                raise RemoteStoreError(f"remote meta id mismatch for {chat}/{pid}")
+            if not zip_path.is_file():
+                marker_sha = ""
+                if marker.is_file():
+                    try:
+                        marker_sha = (
+                            await asyncio.to_thread(marker.read_text, encoding="utf-8")
+                        ).strip()
+                    except OSError:
+                        marker_sha = ""
+                if marker_sha != files["source.zip"]:
+                    changed = True
+            if not changed:
+                return False
+            await asyncio.to_thread(target.mkdir, parents=True, exist_ok=True)
+            tmp_meta = meta_path.with_name("meta.json.tmp")
+            await asyncio.to_thread(tmp_meta.write_bytes, meta_bytes)
+            await asyncio.to_thread(tmp_meta.replace, meta_path)
+            if not zip_path.is_file():
+                tmp_marker = marker.with_name("source.zip.remote.tmp")
+                await asyncio.to_thread(
+                    tmp_marker.write_text, files["source.zip"], encoding="utf-8"
+                )
+                await asyncio.to_thread(tmp_marker.replace, marker)
+            else:
+                with suppress(OSError):
+                    await asyncio.to_thread(marker.unlink)
+            return True
+
+        results = await asyncio.gather(
+            *(sync_project(chat, pid, files) for (chat, pid), files in wanted.items()),
+            return_exceptions=True,
+        )
+        synced = 0
+        errors: list[BaseException] = []
+        for item in results:
+            if isinstance(item, BaseException):
+                errors.append(item)
+            elif item:
+                synced += 1
+        if errors:
+            raise RemoteStoreError(
+                f"{len(errors)} remote project(s) failed to sync: {errors[0]}"
+            )
+        return synced
 
     async def pull_projects(self, projects_root: Path) -> int:
         """Materialize remote saved projects locally; returns projects written/synced."""
