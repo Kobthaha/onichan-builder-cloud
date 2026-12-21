@@ -41,6 +41,9 @@ jobs:
           token: ${{ secrets.GH_PAT }}
           fetch-depth: 1
 
+      - name: Show toolchain
+        run: xcodebuild -version
+
       - name: Resolve project and scheme
         id: resolve
         shell: bash
@@ -55,13 +58,6 @@ jobs:
             exit 1
           fi
           SCHEME="${{ inputs.scheme }}"
-          if [ -z "$SCHEME" ]; then
-            # Shared schemes are plain XML files; reading them skips xcodebuild -list (3-5s).
-            CAND=$(find "$(dirname "$PROJECT")" -maxdepth 4 -path '*/xcshareddata/xcschemes/*.xcscheme' -not -path '*/Pods/*' | sort | head -n 1 || true)
-            if [ -n "$CAND" ]; then
-              SCHEME=$(basename "$CAND" .xcscheme)
-            fi
-          fi
           if [ -z "$SCHEME" ]; then
             if [[ "$PROJECT" == *.xcworkspace ]]; then
               SCHEME=$(xcodebuild -workspace "$PROJECT" -list -json | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["workspace"]["schemes"][0])')
@@ -91,9 +87,6 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            COMPILER_INDEX_STORE_ENABLE=NO \
-            DEBUG_INFORMATION_FORMAT=dwarf \
-            SWIFT_COMPILATION_MODE=singlefile \
             build 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       - name: Install ldid
