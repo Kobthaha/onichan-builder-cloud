@@ -52,6 +52,9 @@ class Config:
     # Public host repo that runs the build workflows; empty = run in upload repo.
     build_repo: str = ""
     build_branch: str = "main"
+    # macOS runner labels tried in order when a queued build gets no machine.
+    runner_labels: tuple[str, ...] = ("macos-15-intel", "macos-15")
+    runner_rotate_seconds: float = 45.0
     ai_base_url: str = "http://127.0.0.1:11434/v1"
     ai_api_key: str = ""
     ai_model: str = ""
@@ -109,6 +112,12 @@ class Config:
             exe_eta_fallback=float(_optional("EXE_ETA_FALLBACK_SECONDS", "300")),
             build_repo=_optional_repo("BUILD_REPO"),
             build_branch=_optional("BUILD_BRANCH", "main"),
+            runner_labels=tuple(
+                part.strip()
+                for part in _optional("RUNNER_LABELS", "macos-15-intel,macos-15").split(",")
+                if part.strip()
+            ),
+            runner_rotate_seconds=float(_optional("RUNNER_ROTATE_SECONDS", "45")),
             ai_base_url=_optional("AI_BASE_URL", "http://127.0.0.1:11434/v1"),
             ai_api_key=os.environ.get("AI_API_KEY", "").strip(),
             ai_model=_optional("AI_MODEL", ""),

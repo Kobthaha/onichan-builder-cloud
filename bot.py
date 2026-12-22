@@ -114,6 +114,8 @@ class ActiveBuild:
     baseline: int
     source_name: str = ""
     marker: str = ""
+    # Workflow dispatch inputs of the tracked run; None for local/fallback runs.
+    inputs: dict[str, str] | None = None
     run_id: int | None = None
     task: asyncio.Task | None = None
     cancelled: bool = False
@@ -1979,6 +1981,58 @@ async def cancel_late_run(
 
 RUNNER_UNAVAILABLE_RETRIES = 3
 RUNNER_RERUN_WAIT_SECONDS = 90.0
+RUNNER_ROTATE_MAX = 4
+RUNNER_QUEUED_STATES = ("queued", "waiting", "pending", "requested")
+
+
+def runner_dispatch_inputs(
+    base: dict[str, str], labels: tuple[str, ...], index: int
+) -> dict[str, str]:
+    """Dispatch inputs with the chosen macOS runner label; empty labels leave default."""
+    inputs = dict(base)
+    if labels:
+        inputs["runs_on"] = labels[index % len(labels)]
+    return inputs
+
+
+def job_waiting_for_runner(jobs: list[dict]) -> bool:
+    """True while every job is still queued and no runner has picked it up."""
+    if not jobs:
+        return False
+    for job in jobs:
+        if str(job.get("status") or "") not in ("queued", "waiting", "pending"):
+            return False
+        if job.get("steps"):
+            return False
+        if str(job.get("runner_name") or "").strip():
+            return False
+        if job.get("runner_id") not in (0, None):
+            return False
+    return True
+
+
+async def cancel_queued_run(gh: GitHub, run_id: int, timeout: float = 60.0) -> bool:
+    """Cancel a still-queued run and wait for it to settle.
+
+    The replacement shares the source branch's concurrency group, so the old run
+    must reach `completed` first; dispatching while it is active would leave the
+    new run pending in the group (and the next rotation would drop it).
+    """
+    try:
+        await gh.cancel(run_id)
+    except GitHubError as exc:
+        log.warning("cancel queued run %s failed: %s", run_id, exc)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2)
+        try:
+            current = await gh.get_run(run_id)
+        except GitHubError as exc:
+            log.warning("queued run %s status lookup failed: %s", run_id, exc)
+            continue
+        if str(current.get("status") or "") == "completed":
+            return True
+    return False
 
 
 def job_never_acquired(jobs: list[dict]) -> bool:
@@ -2186,6 +2240,9 @@ async def watch_run(
         last_text = ""
         last_number = 0
         runner_retries = 0
+        runner_idx = 0
+        rotations = 0
+        queued_since: float | None = None
         while True:
             try:
                 run = await gh.get_run(run_id)
@@ -2210,6 +2267,90 @@ async def watch_run(
             if text != last_text:
                 await safe_edit(bot, chat_id, message_id, text)
                 last_text = text
+
+            status = str(run.get("status") or "")
+            if status in RUNNER_QUEUED_STATES:
+                if queued_since is None:
+                    queued_since = time.monotonic()
+                if (
+                    not build.cancelled
+                    and bool(build.inputs and "runs_on" in build.inputs)
+                    and len(cfg.runner_labels) > 1
+                    and cfg.runner_rotate_seconds > 0
+                    and rotations < RUNNER_ROTATE_MAX
+                    and time.monotonic() - queued_since >= cfg.runner_rotate_seconds
+                ):
+                    try:
+                        pending_jobs = await gh.run_jobs(run_id)
+                    except GitHubError as exc:
+                        log.warning("job list failed for run %s: %s", run_id, exc)
+                        pending_jobs = []
+                    if job_waiting_for_runner(pending_jobs):
+                        next_idx = (runner_idx + 1) % len(cfg.runner_labels)
+                        old_number = number or run_id
+                        log.info(
+                            "run %s waiting %.0fs on %s; switching to %s (%d/%d)",
+                            run_id,
+                            time.monotonic() - queued_since,
+                            cfg.runner_labels[runner_idx],
+                            cfg.runner_labels[next_idx],
+                            rotations + 1,
+                            RUNNER_ROTATE_MAX,
+                        )
+                        await cancel_queued_run(gh, run_id)
+                        if build.cancelled:
+                            continue
+                        base_inputs = {
+                            key: value
+                            for key, value in build.inputs.items()
+                            if key != "runs_on"
+                        }
+                        build.inputs = runner_dispatch_inputs(
+                            base_inputs, cfg.runner_labels, next_idx
+                        )
+                        try:
+                            build.baseline = await gh.newest_build_run_id()
+                            await gh.dispatch(workflow, cfg.build_branch, build.inputs)
+                            fresh = await await_new_run(
+                                cfg, gh, branch, build.baseline, build
+                            )
+                        except BuildCancelled:
+                            return
+                        except GitHubError as exc:
+                            await safe_edit(
+                                bot,
+                                chat_id,
+                                message_id,
+                                f"⚠️ <b>Không chuyển được máy build</b>\n• {clean(exc)}",
+                            )
+                            return
+                        run_id = int(fresh["id"])
+                        run = fresh
+                        build.run_id = run_id
+                        LAST_RUNS[chat_id] = {
+                            "gh": gh,
+                            "run_id": run_id,
+                            "branch": branch,
+                            "workflow": workflow,
+                            "kind": label,
+                            "source_name": build.source_name,
+                        }
+                        runner_idx = next_idx
+                        rotations += 1
+                        queued_since = None
+                        last_text = ""
+                        started = time.monotonic()
+                        new_number = int(fresh.get("run_number") or 0)
+                        last_number = new_number
+                        await bot.send_message(
+                            chat_id,
+                            "🔁 <b>Máy macOS xếp hàng lâu — bot chuyển sang máy khác</b>\n"
+                            f"• Lần chạy #{old_number} → "
+                            f"#{new_number or run_id} ({rotations}/{RUNNER_ROTATE_MAX}).",
+                        )
+                        continue
+            else:
+                queued_since = None
 
             if run.get("status") == "completed":
                 if (
@@ -2314,13 +2455,15 @@ async def start_build(
     workflow = cfg.upload_workflow if use_host else cfg.workflow
     marker = f"{cfg.repo}@{branch}" if use_host else ""
     try:
+        inputs: dict[str, str] | None = None
         if use_host:
             baseline = await run_gh.newest_build_run_id()
-            await run_gh.dispatch(
-                workflow,
-                cfg.build_branch,
+            inputs = runner_dispatch_inputs(
                 {"source_repo": cfg.repo, "source_ref": branch},
+                cfg.runner_labels,
+                0,
             )
+            await run_gh.dispatch(workflow, cfg.build_branch, inputs)
         else:
             baseline = await gh.newest_run_id(branch)
             await gh.dispatch(cfg.workflow, branch, DEFAULT_INPUTS)
@@ -2344,6 +2487,7 @@ async def start_build(
         baseline=baseline,
         source_name=f"{cfg.repo}@{branch}",
         marker=marker,
+        inputs=inputs,
     )
     ACTIVE_BUILDS[chat_id] = build
     build.task = asyncio.create_task(
@@ -2381,6 +2525,13 @@ async def start_zip_build_files(
 
     branch = f"upload-{int(time.time() * 1000)}"
     project_line = project_summary(files, kind)
+    dispatch_inputs: dict[str, str] = {}
+    if use_host:
+        dispatch_inputs = {"source_repo": cfg.upload_repo, "source_ref": branch}
+        if label in ("IPA", "TIPA"):
+            dispatch_inputs = runner_dispatch_inputs(
+                dispatch_inputs, cfg.runner_labels, 0
+            )
     build = ActiveBuild(
         client=run_gh,
         branch=branch,
@@ -2390,6 +2541,7 @@ async def start_zip_build_files(
         baseline=0,
         source_name=zip_name,
         marker=f"{cfg.upload_repo}@{branch}" if use_host else "",
+        inputs=dispatch_inputs or None,
     )
     ACTIVE_BUILDS[chat_id] = build
     try:
@@ -2414,7 +2566,7 @@ async def start_zip_build_files(
             await run_gh.dispatch(
                 workflow_name,
                 cfg.build_branch,
-                {"source_repo": cfg.upload_repo, "source_ref": branch},
+                dispatch_inputs,
             )
         else:
             await ghu.dispatch(workflow_name, branch, {})

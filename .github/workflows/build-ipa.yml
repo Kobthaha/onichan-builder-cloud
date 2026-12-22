@@ -24,6 +24,10 @@ on:
         description: Path to .xcworkspace or .xcodeproj (blank = auto)
         required: false
         default: ""
+      runs_on:
+        description: macOS runner label (blank = macos-15)
+        required: false
+        default: ""
 
 concurrency:
   group: build-ipa-${{ inputs.source_ref }}
@@ -31,7 +35,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runs_on || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
