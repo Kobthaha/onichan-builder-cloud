@@ -1,0 +1,12 @@
+name: bench-labels
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        required: true
+jobs:
+  probe:
+    runs-on: ${{ inputs.label }}
+    timeout-minutes: 10
+    steps:
+      - run: sw_vers; uname -m; xcodebuild -version | head -2
