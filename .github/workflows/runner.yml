@@ -84,23 +84,67 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - name: Install archive tools
-        run: |
-          set -e
-          sudo apt-get update -qq
-          for pkg in p7zip-full p7zip-rar unrar-free unar; do
-            sudo apt-get install -y -qq "$pkg" || true
-          done
-          command -v 7z || command -v 7zz || true
-
       - name: Install Python dependencies
         run: python -m pip install -r requirements.txt
 
-      - name: Install Ollama
+      # Archive tools, Ollama and the Bot API image are three independent
+      # downloads. Running them together turns three serial waits into one.
+      - name: Install toolchain (parallel)
         run: |
           set -euo pipefail
-          curl -fsSL https://ollama.com/install.sh | sh
-          ollama --version
+          (
+            sudo apt-get update -qq
+            for pkg in p7zip-full p7zip-rar unrar-free unar; do
+              sudo apt-get install -y -qq "$pkg" || true
+            done
+            command -v 7z || command -v 7zz || true
+          ) >"$RUNNER_TEMP/apt-install.log" 2>&1 &
+          APT_PID=$!
+          (
+            # The zst tarball holds bin/ + lib/ as-is; extracting it skips the
+            # installer's GPU probing and the systemd unit this job kills anyway.
+            if command -v zstd >/dev/null 2>&1; then
+              mkdir -p "$HOME/ollama-dist"
+              curl -fsSL https://ollama.com/download/ollama-linux-amd64.tar.zst \
+                | zstd -d | tar -xf - -C "$HOME/ollama-dist"
+              echo "$HOME/ollama-dist/bin" >> "$GITHUB_PATH"
+              "$HOME/ollama-dist/bin/ollama" --version
+            else
+              curl -fsSL https://ollama.com/install.sh | sh
+              ollama --version
+            fi
+          ) >"$RUNNER_TEMP/ollama-install.log" 2>&1 &
+          OLLAMA_PID=$!
+          (
+            docker pull aiogram/telegram-bot-api:latest
+          ) >"$RUNNER_TEMP/docker-pull.log" 2>&1 &
+          DOCKER_PID=$!
+          failed=0
+          for pair in "apt:$APT_PID" "ollama:$OLLAMA_PID" "docker:$DOCKER_PID"; do
+            name=${pair%%:*}
+            pid=${pair##*:}
+            if wait "$pid"; then
+              echo "$name install OK"
+            else
+              echo "$name install FAILED" >&2
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            tail -n 40 "$RUNNER_TEMP"/apt-install.log \
+              "$RUNNER_TEMP"/ollama-install.log \
+              "$RUNNER_TEMP"/docker-pull.log >&2 || true
+            exit 1
+          fi
+          # ollama-dist joins PATH for later steps only; verify the binary here.
+          if [ -x "$HOME/ollama-dist/bin/ollama" ]; then
+            "$HOME/ollama-dist/bin/ollama" --version
+          else
+            command -v ollama
+            ollama --version
+          fi
+          docker image inspect aiogram/telegram-bot-api:latest >/dev/null
+          echo "toolchain ready"
 
       - name: Start local Telegram Bot API server
         env:
@@ -108,7 +152,6 @@ jobs:
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH || 'b18441a1ff607e10a989891a5462e627' }}
         run: |
           set -euo pipefail
-          docker pull aiogram/telegram-bot-api:latest
           mkdir -p "$PWD/tg-api-data"
           docker rm -f tg-api >/dev/null 2>&1 || true
           # Same uid as the bot + identical host/container path so getFile (--local)
@@ -145,9 +188,9 @@ jobs:
         run: |
           set -euo pipefail
           df -h / /tmp || true
-          # install.sh starts a systemd service under the `ollama` user, which
-          # does not inherit OLLAMA_CONTEXT_LENGTH/OLLAMA_MODELS from this job.
-          # Stop it and run our own server as the runner user so the env applies.
+          # The installer fallback can leave a systemd service under the `ollama`
+          # user, which would not inherit this job's OLLAMA_* env. Clear it and
+          # serve as the runner user so OLLAMA_CONTEXT_LENGTH/OLLAMA_MODELS apply.
           sudo systemctl stop ollama 2>/dev/null || true
           sudo systemctl disable ollama 2>/dev/null || true
           sudo fuser -k 11434/tcp 2>/dev/null || true
@@ -177,12 +220,18 @@ jobs:
             sleep 1
           done
           curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
-          ollama pull "$AI_MODEL"
-          # Warm the model in the background so the first source-analysis request
-          # does not also pay the cold-load cost.
-          curl -fsS -m 300 http://127.0.0.1:11434/api/generate \
-            -d "{\"model\":\"$AI_MODEL\",\"prompt\":\"\",\"stream\":false,\"keep_alive\":\"30m\"}" \
-            >/dev/null 2>&1 &
+          # Pull and warm the model behind the bot: builds work immediately,
+          # only AI requests wait on the download.
+          (
+            if ollama pull "$AI_MODEL"; then
+              curl -fsS -m 300 http://127.0.0.1:11434/api/generate \
+                -d "{\"model\":\"$AI_MODEL\",\"prompt\":\"\",\"stream\":false,\"keep_alive\":\"30m\"}" \
+                >/dev/null 2>&1
+              echo "model $AI_MODEL ready"
+            else
+              echo "model $AI_MODEL pull failed" >&2
+            fi
+          ) >> ollama-model.log 2>&1 &
           set +e
           code=1
           for attempt in 1 2 3; do
@@ -207,5 +256,6 @@ jobs:
           path: |
             bot-run.log
             ollama-server.log
+            ollama-model.log
           if-no-files-found: ignore
           retention-days: 3
