@@ -48,9 +48,9 @@ jobs:
       UPLOAD_BRANCH: main
       # macOS runner label rotation: a queued build with no machine after
       # RUNNER_ROTATE_SECONDS is cancelled and redispatched on the next label.
-      # macos-15-intel acquires machines in seconds while arm64 queues 10-15m.
-      RUNNER_LABELS: macos-15-intel,macos-15
-      RUNNER_ROTATE_SECONDS: "90"
+      # arm64 builds fastest; the intel pool is the fallback when arm64 queues.
+      RUNNER_LABELS: macos-15,macos-15-intel
+      RUNNER_ROTATE_SECONDS: "30"
       ETA_FALLBACK_SECONDS: "150"
       APK_ETA_FALLBACK_SECONDS: "240"
       EXE_ETA_FALLBACK_SECONDS: "300"

@@ -53,8 +53,8 @@ class Config:
     build_repo: str = ""
     build_branch: str = "main"
     # macOS runner labels tried in order when a queued build gets no machine.
-    runner_labels: tuple[str, ...] = ("macos-15-intel", "macos-15")
-    runner_rotate_seconds: float = 45.0
+    runner_labels: tuple[str, ...] = ("macos-15", "macos-15-intel")
+    runner_rotate_seconds: float = 30.0
     ai_base_url: str = "http://127.0.0.1:11434/v1"
     ai_api_key: str = ""
     ai_model: str = ""
@@ -114,10 +114,10 @@ class Config:
             build_branch=_optional("BUILD_BRANCH", "main"),
             runner_labels=tuple(
                 part.strip()
-                for part in _optional("RUNNER_LABELS", "macos-15-intel,macos-15").split(",")
+                for part in _optional("RUNNER_LABELS", "macos-15,macos-15-intel").split(",")
                 if part.strip()
             ),
-            runner_rotate_seconds=float(_optional("RUNNER_ROTATE_SECONDS", "45")),
+            runner_rotate_seconds=float(_optional("RUNNER_ROTATE_SECONDS", "30")),
             ai_base_url=_optional("AI_BASE_URL", "http://127.0.0.1:11434/v1"),
             ai_api_key=os.environ.get("AI_API_KEY", "").strip(),
             ai_model=_optional("AI_MODEL", ""),

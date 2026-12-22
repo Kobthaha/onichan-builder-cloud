@@ -1981,7 +1981,7 @@ async def cancel_late_run(
 
 RUNNER_UNAVAILABLE_RETRIES = 3
 RUNNER_RERUN_WAIT_SECONDS = 90.0
-RUNNER_ROTATE_MAX = 2
+RUNNER_ROTATE_MAX = 1
 RUNNER_QUEUED_STATES = ("queued", "waiting", "pending", "requested")
 
 
