@@ -92,6 +92,7 @@ jobs:
             COMPILER_INDEX_STORE_ENABLE=NO \
             DEBUG_INFORMATION_FORMAT=dwarf \
             SWIFT_COMPILATION_MODE=singlefile \
+            SWIFT_OPTIMIZATION_LEVEL=${{ contains(inputs.runs_on, 'intel') && '-Onone' || '-O' }} \
             build 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       - name: Package IPA
