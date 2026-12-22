@@ -2217,31 +2217,52 @@ async def watch_run(
                     and run.get("conclusion") != "success"
                     and runner_retries < RUNNER_UNAVAILABLE_RETRIES
                 ):
-                    try:
-                        jobs = await gh.run_jobs(run_id)
-                    except GitHubError as exc:
-                        log.warning("job list failed for run %s: %s", run_id, exc)
-                        jobs = []
-                    if job_never_acquired(jobs) and await gh.rerun_failed_jobs(run_id):
-                        runner_retries += 1
-                        attempt = int(run.get("run_attempt") or 1)
+                    jobs: list[dict] = []
+                    for poll in range(3):
+                        try:
+                            jobs = await gh.run_jobs(run_id)
+                            break
+                        except GitHubError as exc:
+                            log.warning("job list failed for run %s: %s", run_id, exc)
+                            await asyncio.sleep(2 + poll * 2)
+                    if job_never_acquired(jobs):
+                        # GitHub keeps rejecting a rerun for a few seconds after
+                        # the cancel lands, so space the attempts out instead of
+                        # dropping the run on the first refusal.
+                        rerun_ok = False
+                        for gap in (0, 5, 10):
+                            if gap:
+                                await asyncio.sleep(gap)
+                            if await gh.rerun_failed_jobs(run_id):
+                                rerun_ok = True
+                                break
+                        if rerun_ok:
+                            runner_retries += 1
+                            attempt = int(run.get("run_attempt") or 1)
+                            log.info(
+                                "run %s not acquired by runner; rerun %d/%d",
+                                run_id,
+                                runner_retries,
+                                RUNNER_UNAVAILABLE_RETRIES,
+                            )
+                            await bot.send_message(
+                                chat_id,
+                                f"⏳ <b>GitHub chưa có runner macOS cho lần chạy "
+                                f"#{run.get('run_number') or run_id}</b>\n"
+                                "• Job bị huỷ trước khi nhận máy — bot tự thử lại "
+                                f"({runner_retries}/{RUNNER_UNAVAILABLE_RETRIES}).",
+                            )
+                            if await wait_rerun_start(gh, run_id, attempt):
+                                started = time.monotonic()
+                                last_text = ""
+                                continue
+                    else:
                         log.info(
-                            "run %s not acquired by runner; rerun %d/%d",
+                            "run %s ended %s with %d job(s); no runner retry",
                             run_id,
-                            runner_retries,
-                            RUNNER_UNAVAILABLE_RETRIES,
+                            run.get("conclusion"),
+                            len(jobs),
                         )
-                        await bot.send_message(
-                            chat_id,
-                            f"⏳ <b>GitHub chưa có runner macOS cho lần chạy "
-                            f"#{run.get('run_number') or run_id}</b>\n"
-                            "• Job bị huỷ trước khi nhận máy — bot tự thử lại "
-                            f"({runner_retries}/{RUNNER_UNAVAILABLE_RETRIES}).",
-                        )
-                        if await wait_rerun_start(gh, run_id, attempt):
-                            started = time.monotonic()
-                            last_text = ""
-                            continue
                 break
 
             if time.monotonic() - started > cfg.build_timeout:
