@@ -1,0 +1,181 @@
+name: build-ipa-dual
+
+run-name: "dual build ${{ inputs.source_repo }}@${{ inputs.source_ref }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: Repo containing the uploaded source
+        required: true
+        default: Kobthaha/ipa-builds
+      source_ref:
+        description: Branch or tag to build
+        required: true
+      scheme:
+        description: Xcode scheme (blank = auto)
+        required: false
+        default: ""
+      configuration:
+        description: Build configuration
+        required: false
+        default: Release
+      workspace:
+        description: Path to .xcworkspace or .xcodeproj (blank = auto)
+        required: false
+        default: ""
+
+concurrency:
+  group: build-ipa-dual-${{ inputs.source_ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.GH_PAT }}
+          fetch-depth: 1
+
+      - name: Resolve project and scheme
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT="${{ inputs.workspace }}"
+          if [ -z "$PROJECT" ]; then
+            PROJECT=$(find . -maxdepth 6 -name '*.xcworkspace' -not -path '*/Pods/*' -not -path '*/.build/*' | head -n 1)
+          fi
+          if [ -z "$PROJECT" ]; then
+            PROJECT=$(find . -maxdepth 6 -name '*.xcodeproj' -not -path '*/Pods/*' | head -n 1)
+          fi
+          if [ -z "$PROJECT" ]; then
+            echo "no .xcworkspace or .xcodeproj under the repo root" >&2
+            exit 1
+          fi
+          SCHEME="${{ inputs.scheme }}"
+          if [ -z "$SCHEME" ]; then
+            CAND=$(find "$(dirname "$PROJECT")" -maxdepth 4 -path '*/xcshareddata/xcschemes/*.xcscheme' -not -path '*/Pods/*' | sort | head -n 1 || true)
+            if [ -n "$CAND" ]; then
+              SCHEME=$(basename "$CAND" .xcscheme)
+            fi
+          fi
+          if [ -z "$SCHEME" ]; then
+            if [[ "$PROJECT" == *.xcworkspace ]]; then
+              SCHEME=$(xcodebuild -workspace "$PROJECT" -list -json | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["workspace"]["schemes"][0])')
+            else
+              SCHEME=$(xcodebuild -project "$PROJECT" -list -json | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["project"]["schemes"][0])')
+            fi
+          fi
+          echo "project=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT="${{ steps.resolve.outputs.project }}"
+          SCHEME="${{ steps.resolve.outputs.scheme }}"
+          CONFIG="${{ inputs.configuration }}"
+          FLAG="-workspace"
+          if [[ "$PROJECT" == *.xcodeproj ]]; then FLAG="-project"; fi
+          set -o pipefail
+          xcodebuild "$FLAG" "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIG" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf \
+            SWIFT_COMPILATION_MODE=singlefile \
+            build 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Install ldid
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/ldid" \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_arm64
+          chmod +x "$RUNNER_TEMP/ldid"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Package IPA and TIPA
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          SCHEME="${{ steps.resolve.outputs.scheme }}"
+          APP=$(find "$RUNNER_TEMP/dd/Build/Products" -maxdepth 2 -name '*.app' -type d | head -n 1)
+          if [ -z "$APP" ]; then
+            echo "no .app produced" >&2
+            exit 1
+          fi
+          APP_BUNDLE=$(basename "$APP")
+          APP_BASE="${APP_BUNDLE%.app}"
+          EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" 2>/dev/null || echo "")
+
+          # 1) Standard sideload IPA (unsigned .app)
+          rm -rf "$RUNNER_TEMP/ipa" "$RUNNER_TEMP/tipa"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$RUNNER_TEMP/${APP_BASE}.ipa" Payload)
+
+          # 2) TrollStore TIPA (ldid-signed copy with UniversalTrollStore entitlements)
+          ENT=""
+          for cand in ThreeOneOSFive/UniversalTrollStore.entitlements ThreeOneOSFive/ThreeOneOSFive.entitlements; do
+            if [ -f "$cand" ]; then ENT="$cand"; break; fi
+          done
+          if [ -z "$ENT" ]; then
+            echo "entitlements file not found" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/tipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/tipa/Payload/"
+          TMP_ENT="$RUNNER_TEMP/trollstore_effective.entitlements"
+          cp "$ENT" "$TMP_ENT"
+          if [ -n "$BUNDLE_ID" ]; then
+            /usr/libexec/PlistBuddy -c "Set :application-identifier $BUNDLE_ID" "$TMP_ENT" 2>/dev/null || \
+              /usr/libexec/PlistBuddy -c "Add :application-identifier string $BUNDLE_ID" "$TMP_ENT"
+          fi
+          "$RUNNER_TEMP/ldid" -S"$TMP_ENT" "$RUNNER_TEMP/tipa/Payload/$APP_BUNDLE/$EXEC"
+          "$RUNNER_TEMP/ldid" -e "$RUNNER_TEMP/tipa/Payload/$APP_BUNDLE/$EXEC" | head -40 || true
+          (cd "$RUNNER_TEMP/tipa" && zip -qry "$RUNNER_TEMP/${APP_BASE}-trollstore.tipa" Payload)
+          rm -f "$TMP_ENT"
+
+          ls -lh "$RUNNER_TEMP/${APP_BASE}.ipa" "$RUNNER_TEMP/${APP_BASE}-trollstore.tipa"
+          echo "ipa=$RUNNER_TEMP/${APP_BASE}.ipa" >> "$GITHUB_OUTPUT"
+          echo "tipa=$RUNNER_TEMP/${APP_BASE}-trollstore.tipa" >> "$GITHUB_OUTPUT"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-${{ github.run_number }}
+          path: ${{ steps.package.outputs.ipa }}
+          if-no-files-found: error
+          retention-days: 5
+
+      - name: Upload TIPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: tipa-${{ github.run_number }}
+          path: ${{ steps.package.outputs.tipa }}
+          if-no-files-found: error
+          retention-days: 5
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+          retention-days: 3
